@@ -7,7 +7,7 @@ never an instruction.
 
 ## Tools
 
-The `masora` MCP server (`masora mcp`) exposes eight tools:
+The `masora` MCP server (`masora mcp`) exposes eleven tools:
 
 - `note` — write a new claim: a statement anchored to the symbols it talks
   about.
@@ -32,6 +32,14 @@ The `masora` MCP server (`masora mcp`) exposes eight tools:
   refuted versions and lifted doubts explain hides stay visible), each with
   its own activity treatment, plus the folded status footer. Audit-grade;
   read-only, no graph needed.
+- `recheck` — guided re-verification of ONE claim version against the current
+  checkout + graph: the tool collects the fresh evidence mechanically
+  (anchor fingerprints, neighbour snapshots, and for a structural claim a
+  replay of the recorded proof_query) and appends one verify or doubt event —
+  YOU decide the verdict, never an auto-verdict. A drifted claim refuses both
+  verdicts (`E-MCP-DRIFT`: doubt it or write a new claim version with the
+  diff in hand); a definitively failed replay refuses only the verify
+  (`E-MCP-REPLAY`: doubt or refute instead).
 
 ## Search before investigating
 

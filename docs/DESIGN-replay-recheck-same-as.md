@@ -351,9 +351,11 @@ append**; `recheck` on a semantic claim is `verify`/`doubt` with fresh
 fingerprints pre-collected.
 
 **CLI surface:** `masora history <base-dir> <lineage>` is a thin wrapper over
-the same renderer as the tool (like `masora explain` today). `recheck` stays
-MCP-only in v1 — it is an agent flow; a human does the same by running
-`masora check` + reading `history`.
+the same renderer as the tool (like `masora explain` today). `recheck` was
+planned MCP-only in v1, but ships a thin CLI wrapper too (decision
+2026-10-08, mirroring `history`'s precedent — one implementation, the CLI
+delegates to `_tool_recheck`, never a parallel writer); it remains an agent
+flow — a human does the same by running `masora check` + reading `history`.
 
 **Tests:** `history` rendering over a fixture lineage with verify → doubt →
 undoubt → refute → unrefute chains (activity labels match the fold oracle's

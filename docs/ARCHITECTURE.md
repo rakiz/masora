@@ -399,8 +399,9 @@ is the lineage's, never an empty render. An unknown id is
 Nothing is written, ever. The graph registry's sqlite handle (opened for
 the anchor states) is closed when the story is built. This promotes
 `explain (evidence-chain trace)` out of the TODO's out-of-scope list — the
-remaining advanced tool is `recheck` (`unrefute` shipped as the ninth MCP
-tool, `history` as the tenth — see its row below).
+advanced-tool list is now complete (`unrefute` shipped as the ninth MCP
+tool, `history` as the tenth, `recheck` as the eleventh — see its row
+below).
 
 ## History (`masora/history.py`, §6, FORMAT.md §6)
 
@@ -423,6 +424,31 @@ lineage ULID or any event ULID of the lineage; a unique lineage-id prefix
 resolves, an ambiguous prefix is refused with the candidates listed
 (`E-HISTORY-UNKNOWN`, the `E-EXPLAIN-UNKNOWN` precedent); a tombstoned
 lineage renders its tombstone (the events are gone — the render says so).
+
+## Recheck (`masora/mcp.py` `_tool_recheck`, DESIGN-replay-recheck-same-as.md §3.2)
+
+`recheck` is guided re-verification of ONE claim version against the CURRENT
+checkout + graph: the tool collects the fresh evidence mechanically — anchor
+fingerprints (drift → `E-MCP-DRIFT`, BOTH verdicts refused: the agent decides
+doubt vs a new claim version with the diff in hand, never an auto-doubt —
+owner decision §6.3), fresh neighbour snapshots, and for a structural claim a
+replay of the recorded `proof_query` over the Wave 1 machinery (match →
+verify allowed with the replay evidence line; definitive mismatch/not_found →
+the VERIFY verdict refused with `E-MCP-REPLAY`, nothing written, doubt still
+allowed; provider unavailable or the recorded tool unsupported → BOTH
+verdicts proceed via the honest "proof not replayed" two-step) — then
+appends exactly ONE event via the existing verify/doubt write path
+(`write_and_check`, same atomicity). verdict `verify` → a fresh `.verify`
+(snapshots, `verified_at`, mechanical + agent evidence — the `reason`, when
+given, becomes extra evidence context); verdict `doubt` → a fresh `.doubt`
+targeting the displayed version's newest active verify (reason mandatory).
+The id may be a claim version ULID (that version), the lineage ULID or any
+other event ULID of the lineage (the displayed version); a unique lineage-id
+prefix resolves, unknown/ambiguous → `E-HISTORY-UNKNOWN` (the history
+precedent). The agent decides the verdict — never an auto-verdict. A thin
+CLI wrapper `masora recheck <base-dir> <id> --verdict …` mirrors the tool
+(like `history`). Semantic targets: no replay — fingerprint + suspect
+evidence only.
 
 ## Index and resolution (`masora/index.py`, `masora/gitctx.py`, `masora/resolve.py`, MASORA_DESIGN.md §6.2, §5.4, §8)
 
@@ -715,10 +741,11 @@ context per call — the server does no repo discovery):
 | `undoubt` | same params as `doubt` | Targets the doubt event's ULID only (no lineage form). |
 | `refute` | same params as `doubt` | Targets any event ULID, or a lineage → its displayed version. |
 | `unrefute` | same params as `doubt` | Targets the refute event's ULID only (no lineage form) — the inverse move of refute, the way undoubt relates to doubt (FORMAT.md §5.4); the refuted version becomes a display candidate again. |
-| `search` | `query` or `symbol` (mutually exclusive); optional `any_version`, `base`, `repo_root` | `query`: FTS over the index (auto-**built when missing**, never rebuilt when merely stale — the SessionStart hook owns freshness); a call WITHOUT `repo_root` reuses an existing code-repo-keyed index for the base when one exists (no duplicate base-keyed index, no second probe budget); `W-IDX-STALE` is surfaced in the result text; statuses rendered per lineage. Default filter: the displayed version of each matching lineage (the newest for `none` lineages); `any_version` searches ALL ACTIVE versions, each hit with its own git relation — refuted versions are never searched (a future `history` tool owns refuted archaeology). `symbol`: pure index lookup on the anchors' `identity` (exact SCIP string first, substring fallback) — hits render exactly like FTS hits. |
+| `search` | `query` or `symbol` (mutually exclusive); optional `any_version`, `base`, `repo_root` | `query`: FTS over the index (auto-**built when missing**, never rebuilt when merely stale — the SessionStart hook owns freshness); a call WITHOUT `repo_root` reuses an existing code-repo-keyed index for the base when one exists (no duplicate base-keyed index, no second probe budget); `W-IDX-STALE` is surfaced in the result text; statuses rendered per lineage. Default filter: the displayed version of each matching lineage (the newest for `none` lineages); `any_version` searches ALL ACTIVE versions, each hit with its own git relation — refuted versions are never searched (the `history` tool owns refuted archaeology). `symbol`: pure index lookup on the anchors' `identity` (exact SCIP string first, substring fallback) — hits render exactly like FTS hits. |
 | `list_stale` | optional `base`, `repo_root` | Two labeled lists (§12.16(f)/(g)): `re-check (N):` — stale/restored/unknown lineages plus `degraded` context ordering (actionable: worth re-verifying on this checkout) — and `not applicable here (N):` — off-version lineages (the knowledge lives on another version line); `no stale lineages` when both are empty. |
 | `explain` | `lineage`; optional `base`, `repo_root` | The fresh one-lineage story (E-EXPLAIN-UNKNOWN on an unknown id); with a repo the git context is re-derived live with a fresh probe budget and surfaced — the `off-version:` field, the `context:` ordering line and per-claim `[established: <relation>]` markers. |
 | `history` | `id`; optional `base`, `repo_root` (`repo_root` is base-RESOLUTION context only — history never opens the graph provider) | The EXHAUSTIVE event chain of ONE lineage — every version, verify, doubt, undoubt, refute and unrefute in ULID order, one block each with its own activity treatment (`active` / `refuted by <ulid>` / `inactive (…)`) and per-verify `doubted`/`refuted` markers, plus the folded status line (displayed version, verification; resolution renders `not evaluated` with the counterfactual labeled, `none` when every version is refuted) as the footer; anchor states render `not evaluated`. Read-only, computed fresh over the fold — never the index, no provider. The id may be the lineage ULID or any event ULID of the lineage; a unique lineage-id prefix resolves, an ambiguous prefix returns the candidates; unknown → `E-HISTORY-UNKNOWN`. |
+| `recheck` | `id`, `verdict` (`verify`\|`doubt`), `repo_root`; optional `base`, `reason`, `evidence[]`, `source`, `name`, `effort` | Guided re-verification of ONE claim version against the CURRENT checkout + graph (DESIGN-replay-recheck-same-as.md §3.2): the tool collects the evidence mechanically — anchor fingerprints (drift → `E-MCP-DRIFT`, BOTH verdicts refused — owner decision §6.3: doubt vs a new claim version is the agent's call, never an auto-doubt), fresh neighbour snapshots, and for a structural claim a replay of the recorded `proof_query` (match → verify allowed with the replay evidence line; definitive mismatch/not_found → the VERIFY verdict refused `E-MCP-REPLAY`, nothing written, doubt still allowed; provider unavailable or tool unsupported → BOTH verdicts proceed via the honest "proof not replayed" two-step) — then appends exactly ONE event via the verify/doubt write path. verdict `verify` → a fresh `.verify` (snapshots, `verified_at`, mechanical + agent evidence); verdict `doubt` → a fresh `.doubt` targeting the displayed version's newest active verify (reason mandatory). The id resolves like history (claim version ULID / lineage ULID / any event ULID; unique prefix resolves; unknown/ambiguous → `E-HISTORY-UNKNOWN`). The agent decides the verdict — never an auto-verdict. |
 
 The write path (`masora/write.py`) is shared by all SIX write tools:
 `resolve_base()` honours an explicit `base` parameter first (a caller-provided

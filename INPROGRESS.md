@@ -62,7 +62,54 @@ same-as (TODO.md: deferred-until-×10 block + §12 item 6, owner un-deferred
   explain/checker helper imports kept with the deliberate-sharing comment
   (house idiom, cf. compact.py/gc.py); inline checker import hoisted to
   module top. Suite green (967 passed), ruff check + format green.
-  Next: Wave 4 (`recheck`).
+- [x] Wave 4 — `recheck`: DONE 2026-10-08. `recheck` MCP tool (TOOLS +
+  dispatch, `_tool_recheck` in masora/mcp.py): guided re-verification of ONE
+  claim version — mechanically collects fresh evidence (anchor fingerprints;
+  drift → `E-MCP-DRIFT` refusing BOTH verdicts, owner decision §6.3 — fresh
+  neighbour snapshots; structural claim → the recorded proof_query replayed
+  via the Wave 1 adapter, evidence collection factored into
+  `_fresh_anchor_evidence` shared with `_tool_verify`) then appends exactly
+  ONE event via the existing write path (`write_and_check`, same atomicity):
+  verdict verify → a fresh `.verify` (snapshots, verified_at, mechanical +
+  agent evidence, reason as extra evidence context); verdict doubt → a fresh
+  `.doubt` targeting the displayed version's newest active verify (reason
+  mandatory). Refusal matrix per DESIGN §3.2/§6: definitive replay
+  mismatch/not_found → verify refused `E-MCP-REPLAY` (nothing written), doubt
+  still allowed; provider unavailable or tool unsupported → BOTH verdicts
+  proceed via the honest "proof not replayed" two-step; semantic target → no
+  replay. Id resolution per the history/explain precedent (claim version
+  ULID / lineage / any event ULID / unique prefix; unknown or ambiguous →
+  `E-HISTORY-UNKNOWN`); human source refused `E-MCP-HUMAN`. The agent decides
+  the verdict — never an auto-verdict. CLI wrapper `masora recheck <base-dir>
+  <id> --verdict …` mirroring the tool (CLI/MCP parity test); no new
+  diagnostics (reuses E-MCP-DRIFT / E-MCP-REPLAY / E-HISTORY-UNKNOWN —
+  TROUBLESHOOTING rows extended to name recheck). Docs: ARCHITECTURE.md
+  (Recheck section + tool-table row; eleventh-tool note; stale "a future
+  history tool" phrase fixed), README (tool list + quick-start line),
+  AGENT_INSTRUCTIONS + packaged SKILL.md (eleven tools + recheck bullet).
+  Tests: tests/test_mcp.py recheck block (13 after the review adds: structural match with replay
+  evidence, mismatch refusal + doubt alternative, drift both-verdicts,
+  unsupported two-step, semantic no-replay, unknown/ambiguous ids,
+  doubt-without-reason, human refusal, CLI parity). One test fix: the
+  unknown/ambiguous-id test's resolution sanity recheck used raw fixture
+  claims whose anchors do not exist in the graph fixture — made them
+  unanchored (the step exercises id resolution, not graph evidence).
+  Review fixes applied 2026-10-08 (approve + 7 minors): DESIGN §3.2 CLI
+  note (recheck ships the thin CLI wrapper, decision 2026-10-08 —
+  history's precedent, no parallel writer) and the ReplayProvider code
+  block's whitespace churn reverted (the block is deliberately left in its
+  original layout — ruff format churns markdown code blocks, accepted
+  exception); TROUBLESHOOTING `E-MCP-HUMAN` row names recheck;
+  `_fresh_anchor_evidence` docstring states intent, not history;
+  `parsed[claim_version]` in `_tool_recheck` documented as an invariant
+  (displayed is `sel`-picked among the lineage's own parsed versions);
+  two tests added — not_found refuses verify (proof symbol deleted from
+  the store, anchors untouched → not drift) with doubt still targeting the
+  pre-existing verify, and provider-unavailable end-to-end through
+  `_tool_recheck` over a stub registry (server-level impossible by
+  construction, like verify's). Suite green (979 passed), ruff check +
+  format green (except the DESIGN doc block above).
+  Next: Wave 5 (`same-as`), gated on the cppgraph facts-v4 reader.
 
 Previous wave: Phase 7 (recall hygiene) — COMMITTED as 77e3df5 and
 released in 0.8.1 (verified against `git log` 2026-10-08; the earlier

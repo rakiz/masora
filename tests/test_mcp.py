@@ -22,7 +22,7 @@ from masora.frontmatter import load_frontmatter
 from masora.index import build_index, index_db_path, normalize_source
 from masora.sync import git_env
 from masora.ulid import new_ulid
-from masora.write import WriteError, write_and_check
+from masora.write import WriteError, records, write_and_check
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PIN = "2025-06-18"
@@ -233,6 +233,7 @@ def test_handshake_tools_list_shape(server):
         "list_stale",
         "explain",
         "history",
+        "recheck",
     ]
     schemas = {tool["name"]: tool["inputSchema"] for tool in listing["result"]["tools"]}
     assert schemas["note"]["required"] == ["statement", "summary", "repo_root"]
@@ -2199,7 +2200,8 @@ def test_replay_proof_unavailable_registry_takes_the_two_step_branch():
 
     registry = providers.cppgraph_registry(Path("/nowhere"), no_cppgraph=False)
     assert registry.available is False
-    evidence, refusal = _replay_proof(registry, make_proof_query())
+    outcome, evidence, refusal = _replay_proof(registry, make_proof_query())
+    assert outcome == "unavailable"
     assert evidence is None and refusal is None
 
 
@@ -2218,3 +2220,503 @@ def test_verify_semantic_target_is_never_replayed(server, code_repo, base):
     data = load_frontmatter((base / rel).read_text(encoding="utf-8"), rel)
     assert data["evidence"] == ["I read the code"]
     assert "proof" not in text
+
+
+# --- recheck (DESIGN-replay-recheck-same-as.md §3.2, wave 4) ---
+
+
+def _structural_claim(server, repo, base, **overrides):
+    """A structural claim written via the note tool; returns the claim ULID."""
+    overrides.setdefault("proof_query", make_proof_query())
+    note_text, is_error = server.tool("note", structural_note_args(repo, base, **overrides))
+    assert is_error is False
+    return note_text.splitlines()[1].split()[1]
+
+
+def test_recheck_structural_match_appends_verify_with_replay_evidence(server, code_repo, base):
+    """Structural match: recheck appends ONE verify carrying the replay
+    evidence line and fresh snapshots — the mechanical collection + the
+    agent's verdict, via the existing write path."""
+    repo, head = code_repo
+    server.ready()
+    uid = _structural_claim(server, repo, base)
+    text, is_error = server.tool(
+        "recheck",
+        {
+            "id": uid,
+            "verdict": "verify",
+            "reason": "Re-checked after the reindex.",
+            "evidence": ["I re-read the callers"],
+            "repo_root": str(repo),
+            "base": str(base),
+        },
+    )
+    assert is_error is False
+    rel = text.splitlines()[0].removeprefix("wrote ")
+    data = load_frontmatter((base / rel).read_text(encoding="utf-8"), rel)
+    assert data["kind"] == "verify" and data["targets"] == uid
+    assert f"replay cppgraph.what_it_calls {head}: match (2 symbols)" in data["evidence"]
+    assert "I re-read the callers" in data["evidence"]
+    assert "Re-checked after the reindex." in data["evidence"]
+    assert SYM_A in data["snapshots"]
+    assert "proof replayed:" in text
+    assert check_base(base).errors == []
+
+
+def test_recheck_structural_mismatch_refuses_verify_and_writes_nothing(server, code_repo, base):
+    """Definitive replay mismatch → the verify verdict is refused
+    (E-MCP-REPLAY), nothing written; the doubt verdict still works."""
+    repo, _head = code_repo
+    server.ready()
+    uid = _structural_claim(
+        server,
+        repo,
+        base,
+        proof_query=make_proof_query(value=[SYM_B]),  # the graph has 2 callees
+    )
+    text, is_error = server.tool(
+        "recheck",
+        {
+            "id": uid,
+            "verdict": "verify",
+            "repo_root": str(repo),
+            "base": str(base),
+        },
+    )
+    assert is_error is True
+    assert "E-MCP-REPLAY" in text and "mismatch" in text
+    assert not list(base.rglob("*.verify.md")) and not list(base.rglob("*.doubt.md"))
+
+
+def test_recheck_structural_mismatch_doubt_still_allowed(server, code_repo, base):
+    """On a definitive mismatch the doubt verdict proceeds: a fresh .doubt
+    targeting the displayed version's newest active verify, carrying the
+    mechanical mismatch evidence line."""
+    repo, head = code_repo
+    server.ready()
+    uid = _structural_claim(server, repo, base, proof_query=make_proof_query(value=[SYM_B]))
+    # an active verify first (doubt targets it) — recorded while the graph
+    # store matched the claim's expect (one callee)
+    write_graph_db(
+        repo / ".cppgraph" / "repo.graph.db",
+        commit=head,
+        symbols={
+            SYM_A: ("mongo/engine.cpp", 1, 4),
+            SYM_B: ("mongo/engine.cpp", 5, 6),
+            SYM_C: ("mongo/engine.cpp", 7, 8),
+        },
+        calls=[(SYM_A, SYM_B)],
+    )
+    text, is_error = server.tool(
+        "recheck", {"id": uid, "verdict": "verify", "repo_root": str(repo), "base": str(base)}
+    )
+    assert is_error is False, text
+    verify_id = text.splitlines()[1].split()[1]
+    # now the recorded proof no longer replays (a second callee reappears)
+    write_graph_db(
+        repo / ".cppgraph" / "repo.graph.db",
+        commit=head,
+        symbols={
+            SYM_A: ("mongo/engine.cpp", 1, 4),
+            SYM_B: ("mongo/engine.cpp", 5, 6),
+            SYM_C: ("mongo/engine.cpp", 7, 8),
+        },
+        calls=[(SYM_A, SYM_B), (SYM_A, SYM_C)],
+    )
+    text, is_error = server.tool(
+        "recheck",
+        {
+            "id": uid,
+            "verdict": "doubt",
+            "reason": "The recorded proof no longer replays.",
+            "repo_root": str(repo),
+            "base": str(base),
+        },
+    )
+    assert is_error is False
+    rel = text.splitlines()[0].removeprefix("wrote ")
+    data = load_frontmatter((base / rel).read_text(encoding="utf-8"), rel)
+    assert data["kind"] == "doubt" and data["targets"] == verify_id
+    assert data["reason"] == "The recorded proof no longer replays."
+    assert any("mismatch" in item for item in data["evidence"])
+    assert check_base(base).errors == []
+
+
+def test_recheck_drift_refuses_both_verdicts_and_writes_nothing(server, code_repo, base):
+    """Fingerprint drift → E-MCP-DRIFT for BOTH verdicts, nothing written
+    (owner decision §6.3: the agent decides doubt vs a new claim version
+    with the diff in hand, never an auto-doubt)."""
+    repo, _head = code_repo
+    server.ready()
+    uid = _structural_claim(server, repo, base)
+    (repo / "mongo" / "engine.cpp").write_text(
+        SOURCE.replace("    stop();", "    halt();"), encoding="utf-8"
+    )
+    for verdict in ("verify", "doubt"):
+        args = {
+            "id": uid,
+            "verdict": verdict,
+            "repo_root": str(repo),
+            "base": str(base),
+        }
+        if verdict == "doubt":
+            args["reason"] = "maybe wrong"
+        text, is_error = server.tool("recheck", args)
+        assert is_error is True, text
+        assert "E-MCP-DRIFT" in text
+    assert not list(base.rglob("*.verify.md")) and not list(base.rglob("*.doubt.md"))
+
+
+def test_recheck_unsupported_tool_both_verdicts_take_the_two_step(server, code_repo, base):
+    """Provider cannot evaluate the recorded tool (legacy `cppgraph.calls`):
+    BOTH verdicts proceed — never a refusal — with the explicit
+    'proof not replayed' evidence line on the verify."""
+    repo, _head = code_repo
+    server.ready()
+    uid = _structural_claim(server, repo, base, proof_query=make_proof_query(tool="cppgraph.calls"))
+    text, is_error = server.tool(
+        "recheck", {"id": uid, "verdict": "verify", "repo_root": str(repo), "base": str(base)}
+    )
+    assert is_error is False
+    rel = text.splitlines()[0].removeprefix("wrote ")
+    data = load_frontmatter((base / rel).read_text(encoding="utf-8"), rel)
+    assert any("proof not replayed" in line for line in data["evidence"])
+    assert not any("replay cppgraph" in line for line in data["evidence"])
+    verify_id = text.splitlines()[1].split()[1]
+    text, is_error = server.tool(
+        "recheck",
+        {
+            "id": uid,
+            "verdict": "doubt",
+            "reason": "Cautious re-check.",
+            "repo_root": str(repo),
+            "base": str(base),
+        },
+    )
+    assert is_error is False
+    rel = text.splitlines()[0].removeprefix("wrote ")
+    data = load_frontmatter((base / rel).read_text(encoding="utf-8"), rel)
+    assert data["kind"] == "doubt" and data["targets"] == verify_id
+
+
+def test_recheck_not_found_refuses_verify_and_writes_nothing(server, code_repo, base):
+    """`not_found` is a DEFINITIVE replay failure (the queried symbol is gone
+    from the graph store): the verify verdict is refused with E-MCP-REPLAY,
+    nothing written; the doubt verdict still proceeds (the cautious direction
+    is always honest) — it targets the verify recorded while the symbol still
+    existed."""
+    repo, _head = code_repo
+    server.ready()
+    uid = _structural_claim(
+        server, repo, base, proof_query=make_proof_query(symbol=SYM_B, value=[])
+    )
+    # the proof replays while SYM_B exists (what_it_calls(SYM_B) = {}): the
+    # verify a later doubt targets is recorded first
+    text, is_error = server.tool(
+        "recheck",
+        {
+            "id": uid,
+            "verdict": "verify",
+            "evidence": ["x"],
+            "repo_root": str(repo),
+            "base": str(base),
+        },
+    )
+    assert is_error is False
+    # SYM_B is the proof symbol only — the claim's anchor (SYM_A) keeps its
+    # source fingerprint, so removing the symbol is a definitive replay
+    # failure, never drift
+    conn = sqlite3.connect(repo / ".cppgraph" / "repo.graph.db")
+    try:
+        conn.execute("DELETE FROM symbols WHERE symbol = ?", (SYM_B,))
+        conn.commit()
+    finally:
+        conn.close()
+    text, is_error = server.tool(
+        "recheck", {"id": uid, "verdict": "verify", "repo_root": str(repo), "base": str(base)}
+    )
+    assert is_error is True
+    assert "E-MCP-REPLAY" in text and "not_found" in text
+    assert len(list(base.rglob("*.verify.md"))) == 1  # only the pre-existing one
+    text, is_error = server.tool(
+        "recheck",
+        {
+            "id": uid,
+            "verdict": "doubt",
+            "reason": "The recorded symbol no longer exists.",
+            "repo_root": str(repo),
+            "base": str(base),
+        },
+    )
+    assert is_error is False
+    rel = text.splitlines()[0].removeprefix("wrote ")
+    data = load_frontmatter((base / rel).read_text(encoding="utf-8"), rel)
+    assert data["kind"] == "doubt"
+    assert any("not_found" in line for line in data["evidence"])
+
+
+def test_recheck_unavailable_provider_both_verdicts_take_the_two_step(
+    server, code_repo, base, monkeypatch
+):
+    """Provider unavailable → BOTH verdicts proceed via the honest two-step,
+    never a refusal — same rule as verify. Server-level drilling is
+    impossible by construction (an unanchored structural claim is
+    schema-rejected, and an anchored one needs the graph for fingerprints
+    first, E-MCP-GRAPH), so the tool function is invoked in-process over a
+    stub registry whose fingerprints still serve the claim's anchors while
+    the replay itself reports `unavailable` (the found-but-stale store
+    case)."""
+    from masora import providers
+    from masora.mcp import _tool_recheck
+
+    repo, _head = code_repo
+
+    class UnavailableReplayRegistry:
+        """Fingerprints/edges serve the claim; replay reports `unavailable`."""
+
+        available = True
+
+        def __init__(self, claim):
+            self._claim = claim
+
+        @property
+        def graph_commit(self):
+            return "0" * 40
+
+        def fingerprints(self, _provider, identity):
+            return next(a.fingerprint for a in self._claim.anchors if a.identity == identity)
+
+        def edges(self, _provider, identity):
+            return next(a.snapshot for a in self._claim.anchors if a.identity == identity)
+
+        def replay(self, _tool, _args, _expect):
+            return providers.ReplayResult("unavailable")
+
+        def close(self):
+            pass
+
+    # an anchored structural claim whose proof would replay if the provider
+    # could evaluate it
+    note_text, is_error = server.tool(
+        "note", structural_note_args(repo, base, proof_query=make_proof_query())
+    )
+    assert is_error is False
+    uid = note_text.splitlines()[1].split()[1]
+    claim = records(base)[uid]
+
+    real_registry = providers.cppgraph_registry
+    monkeypatch.setattr(
+        providers, "cppgraph_registry", lambda _repo: UnavailableReplayRegistry(claim)
+    )
+
+    text = _tool_recheck(
+        {
+            "id": uid,
+            "verdict": "verify",
+            "evidence": ["x"],
+            "repo_root": str(repo),
+            "base": str(base),
+        }
+    )
+    rel = text.splitlines()[0].removeprefix("wrote ")
+    data = load_frontmatter((base / rel).read_text(encoding="utf-8"), rel)
+    assert data["kind"] == "verify"
+    assert any("proof not replayed" in line for line in data["evidence"])
+    assert not any("replay cppgraph" in line for line in data["evidence"])
+
+    text = _tool_recheck(
+        {
+            "id": uid,
+            "verdict": "doubt",
+            "reason": "Cautious re-check.",
+            "repo_root": str(repo),
+            "base": str(base),
+        }
+    )
+    rel = text.splitlines()[0].removeprefix("wrote ")
+    data = load_frontmatter((base / rel).read_text(encoding="utf-8"), rel)
+    assert data["kind"] == "doubt"
+    assert any("proof not replayed" in line for line in data["evidence"])
+    monkeypatch.setattr(providers, "cppgraph_registry", real_registry)
+
+
+def test_recheck_semantic_claim_no_replay(server, code_repo, base):
+    """Semantic target: no replay, no two-step line, no refusal — the normal
+    verify/doubt path with fresh fingerprints pre-collected."""
+    repo, _head = code_repo
+    server.ready()
+    note_text, _ = server.tool("note", note_args(repo, base))
+    uid = note_text.splitlines()[1].split()[1]
+    text, is_error = server.tool(
+        "recheck",
+        {
+            "id": uid,
+            "verdict": "verify",
+            "evidence": ["I read the code"],
+            "repo_root": str(repo),
+            "base": str(base),
+        },
+    )
+    assert is_error is False
+    rel = text.splitlines()[0].removeprefix("wrote ")
+    data = load_frontmatter((base / rel).read_text(encoding="utf-8"), rel)
+    assert data["evidence"] == ["I read the code"]
+    assert "proof" not in text
+    assert SYM_A in data["snapshots"]
+    text, is_error = server.tool(
+        "recheck",
+        {
+            "id": uid,
+            "verdict": "doubt",
+            "reason": "I now disagree.",
+            "repo_root": str(repo),
+            "base": str(base),
+        },
+    )
+    assert is_error is False
+    rel = text.splitlines()[0].removeprefix("wrote ")
+    data = load_frontmatter((base / rel).read_text(encoding="utf-8"), rel)
+    assert data["kind"] == "doubt"
+    assert "evidence" not in data  # no mechanical lines for a semantic target
+
+
+def test_recheck_unknown_and_ambiguous_ids_use_the_history_codes(server, code_repo, base):
+    """Unknown id / ambiguous prefix → E-HISTORY-UNKNOWN (the history/explain
+    precedent codes), nothing written."""
+    repo, _head = code_repo
+    server.ready()
+    _structural_claim(server, repo, base)
+    # two fixed-ULID UNANCHORED lineages sharing a long prefix, for the
+    # ambiguous case — unanchored so the resolution sanity recheck below is
+    # a pure id-resolution exercise (no graph evidence to refuse)
+    unanchored = {
+        "anchors": [],
+        "unanchored": True,
+        "unanchored_reason": "fixture claim, no anchors",
+    }
+    write_event(
+        base,
+        "2026-09/y/01J8Z3K000000000000000000A.claim.md",
+        make_claim("01J8Z3K000000000000000000A", **unanchored),
+    )
+    write_event(
+        base,
+        "2026-09/z/01J8Z3K000000000000000000B.claim.md",
+        make_claim("01J8Z3K000000000000000000B", **unanchored),
+    )
+    for bad in (
+        "01J8Z3K0000000000000000009",  # unknown
+        "01J8Z3K000000000000000000",  # ambiguous prefix of the two claims above
+    ):
+        text, is_error = server.tool(
+            "recheck",
+            {
+                "id": bad,
+                "verdict": "verify",
+                "evidence": ["x"],
+                "repo_root": str(repo),
+                "base": str(base),
+            },
+        )
+        assert is_error is True
+        assert "E-HISTORY-UNKNOWN" in text
+    # sanity: a unique prefix still resolves (and writes — cleaned by the
+    # tmp base teardown); nothing above wrote anything
+    text, is_error = server.tool(
+        "recheck",
+        {
+            "id": "01J8Z3K000000000000000000A",
+            "verdict": "verify",
+            "evidence": ["x"],
+            "repo_root": str(repo),
+            "base": str(base),
+        },
+    )
+    assert is_error is False
+    assert not list(base.rglob("*.doubt.md"))
+
+
+def test_recheck_doubt_without_reason_is_an_arg_error(server, code_repo, base):
+    repo, _head = code_repo
+    server.ready()
+    uid = _structural_claim(server, repo, base)
+    text, is_error = server.tool(
+        "recheck", {"id": uid, "verdict": "doubt", "repo_root": str(repo), "base": str(base)}
+    )
+    assert is_error is True
+    assert "E-MCP-ARGS" in text and "reason" in text
+
+
+def test_recheck_human_source_refused(server, code_repo, base):
+    repo, _head = code_repo
+    server.ready()
+    uid = _structural_claim(server, repo, base)
+    text, is_error = server.tool(
+        "recheck",
+        {
+            "id": uid,
+            "verdict": "verify",
+            "evidence": ["x"],
+            "repo_root": str(repo),
+            "base": str(base),
+            "source": "human",
+        },
+    )
+    assert is_error is True
+    assert "E-MCP-HUMAN" in text
+
+
+def test_recheck_cli_parity_with_the_mcp_tool(server, code_repo, base, monkeypatch, capsys):
+    """`masora recheck` is a thin wrapper over the same core as the MCP tool:
+    same event bytes, same output shape; a refusal exits 1 and writes nothing."""
+    repo, _head = code_repo
+    server.ready()
+    uid = _structural_claim(server, repo, base)
+    mcp_text, _ = server.tool(
+        "recheck",
+        {
+            "id": uid,
+            "verdict": "verify",
+            "evidence": ["cli parity"],
+            "repo_root": str(repo),
+            "base": str(base),
+        },
+    )
+    assert "proof replayed:" in mcp_text
+    code = main(
+        [
+            "recheck",
+            str(base),
+            uid,
+            "--verdict",
+            "verify",
+            "--evidence",
+            "cli parity",
+            "--repo",
+            str(repo),
+        ]
+    )
+    out = capsys.readouterr().out
+    assert code == 0
+    rel = out.splitlines()[1].removeprefix("wrote ")
+    assert rel.endswith(".verify.md")
+    # and a refusal path: exit 1, nothing written
+    (repo / "mongo" / "engine.cpp").write_text(
+        SOURCE.replace("    stop();", "    halt();"), encoding="utf-8"
+    )
+    code = main(
+        [
+            "recheck",
+            str(base),
+            uid,
+            "--verdict",
+            "verify",
+            "--evidence",
+            "x",
+            "--repo",
+            str(repo),
+        ]
+    )
+    err = capsys.readouterr()
+    assert code == 1
+    assert "E-MCP-DRIFT" in err.out

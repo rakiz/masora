@@ -18,7 +18,9 @@ from pathlib import Path
 
 from . import providers, schema
 from .audit import STATEMENT_MAX
+from .checker import _parse_event_file, discover_event_files
 from .diagnostics import (
+    E_HISTORY_UNKNOWN,
     E_MCP_ANCHOR,
     E_MCP_ARGS,
     E_MCP_DRIFT,
@@ -31,7 +33,7 @@ from .diagnostics import (
     CheckFailure,
     Diag,
 )
-from .explain import ExplainError, explain_lineage
+from .explain import ExplainError, _lineage_records, explain_lineage
 from .history import HistoryError, history_lineage
 from .index import (
     IndexingError,
@@ -455,36 +457,19 @@ def _tool_verify(args: dict) -> str:
     graph_commit = None
     structural_target = claim.record.claim_class == "structural"
     replay_evidence: str | None = None
+    replay_refusal: Diag | None = None
     if not claim.record.unanchored:
         registry = _open_registry(repo_root)
         try:
-            for anchor in claim.anchors:
-                current = registry.fingerprints("code", anchor.identity)
-                snapshot = registry.edges("code", anchor.identity)
-                if current is None or snapshot is None:
-                    raise WriteError(
-                        Diag(
-                            "error",
-                            E_MCP_DRIFT,
-                            f"anchor {anchor.identity} no longer matches the graph — write a new"
-                            " claim version instead (MASORA_DESIGN.md §6.3)",
-                        )
-                    )
-                if current != anchor.fingerprint:
-                    raise WriteError(
-                        Diag(
-                            "error",
-                            E_MCP_DRIFT,
-                            f"anchor {anchor.identity} fingerprint changed since the claim was"
-                            " written — write a new claim version instead (MASORA_DESIGN.md §6.3)",
-                        )
-                    )
-                snapshots[anchor.identity] = snapshot
-            graph_commit = registry.graph_commit
-            if structural_target:
-                replay_evidence, refusal = _replay_proof(registry, claim.record.proof_query)
-                if refusal is not None:
-                    raise WriteError(refusal)
+            (
+                snapshots,
+                graph_commit,
+                _outcome,
+                replay_evidence,
+                replay_refusal,
+            ) = _fresh_anchor_evidence(registry, claim)
+            if replay_refusal is not None:
+                raise WriteError(replay_refusal)
         finally:
             registry.close()
 
@@ -512,12 +497,8 @@ def _tool_verify(args: dict) -> str:
     # fingerprint collection just before already needs the graph) or a stored
     # tool the provider does not implement → the honest two-step: the verify
     # proceeds and the event itself says the proof was not replayed.
-    proof_not_replayed = (
-        "proof not replayed: this verification did not execute the recorded proof_query"
-        " (provider unavailable, or the recorded tool is not replayable)"
-    )
     if structural_target:
-        data["evidence"].append(replay_evidence or proof_not_replayed)
+        data["evidence"].append(replay_evidence or PROOF_NOT_REPLAYED)
 
     rel, warnings = write_and_check(base_dir, data, shared=shared)
     lines = [
@@ -542,19 +523,21 @@ def _tool_verify(args: dict) -> str:
 
 def _replay_proof(
     registry: providers.CppgraphRegistry, proof_query: dict | None
-) -> tuple[str | None, Diag | None]:
+) -> tuple[str | None, str | None, Diag | None]:
     """Replay a structural claim's proof_query (DESIGN-replay-recheck-same-as.md §2.3a).
 
-    Returns (evidence_line, refusal_diag): `match` → the replay evidence line,
-    no diag; definitive `mismatch`/`not_found` → the E-MCP-REPLAY refusal with
-    the expected-vs-got diff; `unavailable`/`unsupported` → (None, None) — the
-    honest two-step, never a refusal.
+    Returns (outcome, evidence_line, refusal_diag): `match` → the replay
+    evidence line, no diag; definitive `mismatch`/`not_found` → the
+    E-MCP-REPLAY refusal with the expected-vs-got diff;
+    `unavailable`/`unsupported` → ("unavailable"/"unsupported", None, None) —
+    the honest two-step, never a refusal.
     """
     query = proof_query or {}
     tool = query.get("tool") or ""
     result = registry.replay(tool, query.get("args") or {}, query.get("expect") or {})
     if result.outcome == "match":
         return (
+            result.outcome,
             f"replay {tool} {registry.graph_commit}: match ({len(result.result)} symbols)",
             None,
         )
@@ -568,15 +551,64 @@ def _replay_proof(
             if len(got) > REPLAY_DIFF_CAP:
                 got = got[:REPLAY_DIFF_CAP] + ["..."]
             got = f"{len(result.result)} symbol(s): {got!r}"
-        return None, Diag(
-            "error",
-            E_MCP_REPLAY,
-            f"verify refused: the recorded proof did not replay ({result.outcome} replaying"
-            f" {tool!r} over the graph store) — expected {expected!r}, got {got}; nothing is"
-            " written (FORMAT.md §6). The correction paths are a new claim version (the code"
-            " moved) or a refute (the claim was wrong)",
+        return (
+            result.outcome,
+            None,
+            Diag(
+                "error",
+                E_MCP_REPLAY,
+                f"verify refused: the recorded proof did not replay ({result.outcome} replaying"
+                f" {tool!r} over the graph store) — expected {expected!r}, got {got}; nothing is"
+                " written (FORMAT.md §6). The correction paths are a new claim version (the code"
+                " moved) or a refute (the claim was wrong)",
+            ),
         )
-    return None, None
+    return result.outcome, None, None
+
+
+def _fresh_anchor_evidence(
+    registry: providers.CppgraphRegistry, claim
+) -> tuple[dict, str | None, str | None, str | None, Diag | None]:
+    """Fresh evidence for one claim, shared by `verify` and `recheck`.
+
+    Collecting the evidence in ONE place keeps the two tools' verdicts honest
+    in the same way: both re-fingerprint the claim's immutable anchor set and
+    both replay a structural claim's recorded proof through the same adapter.
+
+    Returns (snapshots, graph_commit, replay_outcome, replay_evidence,
+    replay_refusal). Anchor drift raises `E-MCP-DRIFT`: verify refuses a
+    verify against a changed fingerprint set, and recheck refuses BOTH
+    verdicts on it (owner decision §6.3: the agent decides doubt vs a new
+    claim version with the diff in hand, never an auto-doubt).
+    """
+    snapshots: dict = {}
+    for anchor in claim.anchors:
+        current = registry.fingerprints("code", anchor.identity)
+        snapshot = registry.edges("code", anchor.identity)
+        if current is None or snapshot is None:
+            raise WriteError(
+                Diag(
+                    "error",
+                    E_MCP_DRIFT,
+                    f"anchor {anchor.identity} no longer matches the graph — write a new"
+                    " claim version instead (MASORA_DESIGN.md §6.3)",
+                )
+            )
+        if current != anchor.fingerprint:
+            raise WriteError(
+                Diag(
+                    "error",
+                    E_MCP_DRIFT,
+                    f"anchor {anchor.identity} fingerprint changed since the claim was"
+                    " written — write a new claim version instead (MASORA_DESIGN.md §6.3)",
+                )
+            )
+        snapshots[anchor.identity] = snapshot
+    graph_commit = registry.graph_commit
+    outcome = replay_evidence = replay_refusal = None
+    if claim.record.claim_class == "structural":
+        outcome, replay_evidence, replay_refusal = _replay_proof(registry, claim.record.proof_query)
+    return snapshots, graph_commit, outcome, replay_evidence, replay_refusal
 
 
 def _tool_targeted(kind: str, args: dict) -> str:
@@ -753,6 +785,238 @@ def _tool_history(args: dict) -> str:
         return history_lineage(base_dir, lineage)
     except HistoryError as exc:
         raise WriteError(*exc.diags) from exc
+
+
+def _resolve_recheck_target(
+    base_dir: Path, target_id: str, envs: dict[str, dict]
+) -> tuple[str, str]:
+    """recheck's id → (lineage, claim version ULID), the history/explain precedent.
+
+    The id may be a claim version ULID (targeting THAT version), the lineage
+    ULID (targeting the displayed version) or any other event ULID of the
+    lineage (its lineage's displayed version); a unique lineage-id prefix
+    resolves like history. Unknown or ambiguous → `E-HISTORY-UNKNOWN` (the
+    history/explain precedent codes, per the design brief). Deliberate
+    sharing of explain's `_lineage_records` — recheck must resolve lineages
+    IDENTICALLY to explain/history (house idiom, cf. history.py)."""
+    records = _lineage_records(base_dir, target_id)
+    if not records:
+        lineages: set[str] = set()
+        for path in discover_event_files(base_dir):
+            record = _parse_event_file(path, str(path.relative_to(base_dir)), [])
+            if record is not None:
+                lineages.add(record.lineage)
+        prefix = sorted(
+            lineage for lineage in lineages if lineage.startswith(target_id) and target_id
+        )
+        if len(prefix) == 1:
+            records = _lineage_records(base_dir, prefix[0])
+        elif len(prefix) > 1:
+            raise WriteError(
+                Diag(
+                    "error",
+                    E_HISTORY_UNKNOWN,
+                    f"{target_id!r} is an ambiguous prefix of several lineage ids:"
+                    f" {', '.join(prefix)} — pass one in full",
+                )
+            )
+        if not records:
+            raise WriteError(
+                Diag(
+                    "error",
+                    E_HISTORY_UNKNOWN,
+                    f"recheck: {target_id!r} resolves to no event id or lineage in this base —"
+                    " the id is the lineage ULID, a claim version ULID, or any event ULID of"
+                    " the lineage; masora check lists every lineage",
+                )
+            )
+    lineage = records[0].lineage
+    claim_ids = {record.id for record in records if record.kind == "claim"}
+    if target_id in claim_ids:
+        return lineage, target_id
+    envelope = envs.get(lineage)
+    displayed = envelope["displayed"] if envelope else None
+    if displayed is None:
+        raise WriteError(
+            Diag(
+                "error",
+                E_HISTORY_UNKNOWN,
+                f"recheck: lineage {lineage} has no displayed claim version to recheck",
+            )
+        )
+    return lineage, displayed
+
+
+PROOF_NOT_REPLAYED = (
+    "proof not replayed: this verification did not execute the recorded proof_query"
+    " (provider unavailable, or the recorded tool is not replayable)"
+)
+
+
+def _tool_recheck(args: dict) -> str:
+    _refuse_human_source(args)
+    target_id = _req_str(args, "id")
+    verdict = args.get("verdict")
+    if verdict not in ("verify", "doubt"):
+        raise WriteError(
+            Diag(
+                "error",
+                E_MCP_ARGS,
+                "missing or invalid required argument 'verdict' (one of ['doubt', 'verify'])",
+            )
+        )
+    reason = _opt_str(args, "reason")
+    evidence = _opt_strlist(args, "evidence")
+    repo_root = Path(_req_str(args, "repo_root"))
+    base_dir = resolve_base(repo_root, _opt_str(args, "base"))
+    head = _require_head(repo_root, "verified_at" if verdict == "verify" else "recorded_at")
+    source = _opt_enum(args, "source", schema.WRITABLE_SOURCE_VALUES, "llm")
+    name = _opt_str(args, "name")
+    if verdict == "doubt" and not reason:
+        raise WriteError(
+            Diag("error", E_MCP_ARGS, "recheck verdict 'doubt' requires a reason (FORMAT.md §5.3)")
+        )
+
+    # M3: ONE shared full-base pass serves target resolution + the pre-check;
+    # the same write path (write_and_check) and the same atomicity as
+    # verify/doubt — recheck is sugar over them with the mechanical evidence
+    # collected (DESIGN-replay-recheck-same-as.md §3.2).
+    shared = checked(base_dir)
+    envs = envelopes(base_dir, shared)
+    parsed = records(base_dir)
+    lineage, claim_version = _resolve_recheck_target(base_dir, target_id, envs)
+    # Invariant: `claim_version` is always in `parsed` — it is either the id
+    # itself (resolved against `parsed` above) or the fold's displayed
+    # version, which `sel` picks among the lineage's OWN parsed claim
+    # versions (fold.py `sel`); the envelopes come from the same parse.
+    claim = parsed[claim_version]
+
+    # Mechanically collect fresh evidence: anchor fingerprints (drift →
+    # E-MCP-DRIFT, BOTH verdicts refused — owner decision §6.3: the agent
+    # decides doubt vs a new claim version with the diff in hand, never an
+    # auto-doubt) and, for a structural claim, the recorded proof_query
+    # replay. The replay refusal matrix: match → verify allowed; definitive
+    # mismatch/not_found → the VERIFY verdict refused (E-MCP-REPLAY, nothing
+    # written), doubt still allowed; provider unavailable or tool unsupported
+    # → BOTH verdicts proceed via the honest two-step.
+    snapshots: dict = {}
+    graph_commit = None
+    structural = claim.record.claim_class == "structural"
+    replay_outcome: str | None = None
+    replay_evidence: str | None = None
+    replay_refusal: Diag | None = None
+    if not claim.record.unanchored:
+        registry = _open_registry(repo_root)
+        try:
+            (
+                snapshots,
+                graph_commit,
+                replay_outcome,
+                replay_evidence,
+                replay_refusal,
+            ) = _fresh_anchor_evidence(registry, claim)
+        finally:
+            registry.close()
+
+    tool = (claim.record.proof_query or {}).get("tool") or ""
+    mechanical: list[str] = []
+    if structural:
+        if replay_refusal is not None:
+            mechanical.append(
+                f"replay {tool} {graph_commit}: {replay_outcome} — the recorded proof did not"
+                " replay over the graph store (a verify verdict is refused: E-MCP-REPLAY;"
+                " the correction paths are a new claim version or a refute)"
+            )
+        else:
+            mechanical.append(replay_evidence or PROOF_NOT_REPLAYED)
+
+    if verdict == "doubt":
+        # A fresh .doubt targeting the displayed version's newest active verify.
+        doubt_target, _ = _resolve_target(base_dir, parsed, lineage, "recheck", "verify", envs)
+        uid = new_ulid()
+        data: dict = {
+            "format_version": schema.SUPPORTED_FORMAT_VERSION,
+            "id": uid,
+            "lineage": lineage,
+            "kind": "doubt",
+            "targets": doubt_target,
+            "source": source,
+            "reason": reason,
+        }
+        _apply_provenance(data, base_dir, source, name, args.get("effort"))
+        data["recorded_at"] = {"commit": head, "graph_commit": graph_commit}
+        lines = capture_lines(repo_root, head)
+        if lines:
+            data["recorded_at"]["lines"] = lines
+        if evidence or mechanical:
+            data["evidence"] = [*(evidence or []), *mechanical]
+        rel, warnings = write_and_check(base_dir, data, shared=shared)
+        out = [
+            f"wrote {rel}",
+            f"id {uid}",
+            f"lineage {lineage}",
+            f"target {doubt_target}",
+            f"source {source}",
+        ]
+        if structural:
+            out.append(f"proof replay: {replay_outcome or 'not evaluated'}")
+        out.extend(f"warning {diag.render()}" for diag in warnings)
+        return "\n".join(out)
+
+    # verdict == "verify": a definitive replay failure refuses the verify
+    # (E-MCP-REPLAY, nothing written — FORMAT.md §6 atomicity).
+    if replay_refusal is not None:
+        raise WriteError(replay_refusal)
+    evidence_lines = list(evidence or [])
+    if reason:
+        # For verify the reason becomes extra evidence context (the .verify
+        # event shape has no reason field — FORMAT.md §5.2).
+        evidence_lines.append(reason)
+    if not evidence_lines and not mechanical:
+        raise WriteError(
+            Diag(
+                "error",
+                E_MCP_ARGS,
+                "recheck verdict 'verify' needs evidence, a reason, or a structural target's"
+                " replay line — a verify event cannot be written with empty evidence"
+                " (FORMAT.md §5.2)",
+            )
+        )
+    uid = new_ulid()
+    data = {
+        "format_version": schema.SUPPORTED_FORMAT_VERSION,
+        "id": uid,
+        "lineage": lineage,
+        "kind": "verify",
+        "targets": claim_version,
+        "source": source,
+    }
+    _apply_provenance(data, base_dir, source, name, args.get("effort"))
+    data["verified_at"] = {"commit": head, "graph_commit": graph_commit}
+    lines = capture_lines(repo_root, head)
+    if lines:
+        data["verified_at"]["lines"] = lines
+    data["evidence"] = [*evidence_lines, *mechanical]
+    data["snapshots"] = snapshots
+    rel, warnings = write_and_check(base_dir, data, shared=shared)
+    out = [
+        f"wrote {rel}",
+        f"id {uid}",
+        f"lineage {lineage}",
+        f"target {claim_version}",
+        f"source {source}",
+        f"snapshots {len(snapshots)}",
+    ]
+    if structural:
+        if replay_evidence is not None:
+            out.append(f"proof replayed: {replay_evidence}")
+        else:
+            out.append(
+                "proof not replayed (structural target — the recorded proof_query was not"
+                " executed; provider unavailable or tool unsupported)"
+            )
+    out.extend(f"warning {diag.render()}" for diag in warnings)
+    return "\n".join(out)
 
 
 def _tool_list_stale(args: dict) -> str:
@@ -1233,6 +1497,63 @@ TOOLS = [
             ["id"],
         ),
     },
+    {
+        "name": "recheck",
+        "description": (
+            "Guided re-verification of ONE claim version against the CURRENT checkout + graph"
+            " (DESIGN-replay-recheck-same-as.md §3.2): the tool collects the fresh evidence"
+            " mechanically — anchor fingerprints (drift → E-MCP-DRIFT refusal, BOTH verdicts:"
+            " decide doubt vs a new claim version with the diff in hand), fresh neighbour"
+            " snapshots, and for a structural claim a replay of the recorded proof_query (match"
+            " → verify allowed with a replay evidence line; definitive mismatch/not_found → the"
+            " verify verdict is refused with E-MCP-REPLAY, nothing written, doubt still"
+            " allowed; provider unavailable or tool unsupported → BOTH verdicts proceed via the"
+            " honest 'proof not replayed' two-step) — then appends exactly ONE event via the"
+            " verify/doubt write path. verdict: verify → a fresh .verify (snapshots,"
+            " verified_at, mechanical + agent evidence); verdict: doubt → a fresh .doubt"
+            " targeting the displayed version's newest active verify (reason mandatory). The"
+            " agent decides the verdict — never an auto-verdict."
+        ),
+        "inputSchema": _schema(
+            {
+                "id": _str(
+                    description="a claim version ULID (targets THAT version), the lineage ULID"
+                    " (→ the displayed version), or any other event ULID of the lineage; a"
+                    " unique lineage-id prefix resolves (E-HISTORY-UNKNOWN otherwise)"
+                ),
+                "verdict": {
+                    "type": "string",
+                    "enum": ["verify", "doubt"],
+                    "description": "the agent's decision — recheck never picks one",
+                },
+                "reason": _str(
+                    description="MANDATORY for verdict 'doubt' (why the verification is"
+                    " doubted); for verdict 'verify' it becomes extra evidence context"
+                ),
+                "evidence": {
+                    "type": "array",
+                    "items": _str(),
+                    "description": "additional human/agent evidence lines to record",
+                },
+                "repo_root": _str(description="path to the code repo checkout"),
+                **_BASE_PROPS,
+                "source": {
+                    "type": "string",
+                    "enum": ["human", "llm"],
+                    "description": "default llm; human is REFUSED over MCP (local CLI act with interactive confirmation)",
+                },
+                "name": _str(
+                    description="free string when source is llm: the exact model id, never an agent or tool alias"
+                ),
+                "effort": {
+                    "type": "string",
+                    "enum": ["low", "medium", "high"],
+                    "description": "only when source is llm",
+                },
+            },
+            ["id", "verdict", "repo_root"],
+        ),
+    },
 ]
 
 _TOOL_BY_NAME = {
@@ -1246,6 +1567,7 @@ _TOOL_BY_NAME = {
     "list_stale": _tool_list_stale,
     "explain": _tool_explain,
     "history": _tool_history,
+    "recheck": _tool_recheck,
 }
 
 

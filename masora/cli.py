@@ -33,7 +33,7 @@ from .index import (
     search_symbol_capped,
 )
 from .init import run as run_init
-from .mcp import PROTOCOL_VERSION
+from .mcp import PROTOCOL_VERSION, _tool_recheck
 from .mcp import serve as run_mcp
 from .providers import cppgraph_registry, discover_graph_db
 from .replay import (
@@ -59,6 +59,7 @@ BASE_COMMANDS = (
     "search",
     "explain",
     "history",
+    "recheck",
     "reset",
     "union",
 )
@@ -504,12 +505,61 @@ def main(argv: list[str] | None = None) -> int:
         help="the lineage ULID, or any event ULID of the lineage (a unique lineage-id"
         " prefix resolves; an ambiguous prefix returns the candidates)",
     )
+    recheck = sub.add_parser(
+        "recheck",
+        help="guided re-verification of ONE claim version: collect fresh evidence, append verify/doubt",
+        description="Exit codes: 0 event appended, 1 refused (nothing written). The CLI"
+        " wrapper over the recheck MCP tool (same write path, same atomicity):"
+        " mechanically collects fresh anchor fingerprints (drift → E-MCP-DRIFT, BOTH"
+        " verdicts refused — decide doubt vs a new claim version with the diff in hand)"
+        " and, for a structural claim, replays the recorded proof_query (match → verify"
+        " allowed with a replay evidence line; definitive mismatch/not_found → the verify"
+        " verdict refused E-MCP-REPLAY, doubt still allowed; provider unavailable or tool"
+        " unsupported → both verdicts proceed via the honest 'proof not replayed'"
+        " two-step), then appends exactly ONE event — a .verify (verdict verify) or a"
+        " .doubt (verdict doubt, reason mandatory) targeting the displayed version's"
+        " newest active verify. The verdict is always the caller's — never an"
+        " auto-verdict. source is always llm (human provenance stays a local, confirming"
+        " act).",
+    )
+    recheck.add_argument("base_dir", type=Path, help="path to the Masora base directory")
+    recheck.add_argument(
+        "lineage_id",
+        help="a claim version ULID (targets THAT version), the lineage ULID (→ the"
+        " displayed version), or any other event ULID of the lineage (a unique"
+        " lineage-id prefix resolves; E-HISTORY-UNKNOWN otherwise)",
+    )
+    recheck.add_argument(
+        "--verdict",
+        required=True,
+        choices=["verify", "doubt"],
+        help="the agent's decision — recheck never picks one",
+    )
+    recheck.add_argument(
+        "--reason",
+        default=None,
+        help="mandatory for verdict doubt; for verify it becomes extra evidence context",
+    )
+    recheck.add_argument(
+        "--evidence",
+        action="append",
+        default=None,
+        metavar="LINE",
+        help="additional evidence line to record; repeatable",
+    )
+    recheck.add_argument(
+        "--repo",
+        type=Path,
+        default=Path("."),
+        help="path to the code repo checkout the fingerprints and the proof replay run"
+        " against (default: current directory)",
+    )
     sub.add_parser(
         "mcp",
         help="run the MCP stdio server (MASORA_DESIGN.md §10.4)",
         description="Hand-rolled minimal MCP server over stdio: newline-delimited JSON-RPC 2.0,"
         f" protocol version {PROTOCOL_VERSION} (negotiated: the result always carries it), tools only — note, verify,"
-        " doubt, undoubt, refute, unrefute, search, list_stale, explain, history. Responses go to stdout; protocol anomalies"
+        " doubt, undoubt, refute, unrefute, search, list_stale, explain, history, recheck. Responses go to stdout; protocol anomalies"
         " to stderr (W-MCP-PROTO); the loop survives malformed input.",
     )
     facts = sub.add_parser(
@@ -701,6 +751,10 @@ def main(argv: list[str] | None = None) -> int:
         return _run_explain(args.base_dir, args.lineage_id, args.repo)
     if args.command == "history":
         return _run_history(args.base_dir, args.lineage_id)
+    if args.command == "recheck":
+        return _run_recheck(
+            args.base_dir, args.lineage_id, args.repo, args.verdict, args.reason, args.evidence
+        )
     if args.command == "mcp":
         return run_mcp()
     if args.command == "facts":
@@ -953,4 +1007,37 @@ def _run_history(base_dir: Path, lineage_id: str) -> int:
         print(f"FAILED: {len(exc.diags)} error(s)")
         return 1
     print(block)
+    return 0
+
+
+def _run_recheck(
+    base_dir: Path,
+    lineage_id: str,
+    repo: Path,
+    verdict: str,
+    reason: str | None,
+    evidence: list[str] | None,
+) -> int:
+    print(f"masora recheck {base_dir} {lineage_id}")
+    if not base_dir.is_dir():
+        print(f"masora recheck: base directory does not exist: {base_dir}", file=sys.stderr)
+        return 1
+    args: dict = {
+        "id": lineage_id,
+        "verdict": verdict,
+        "repo_root": str(repo),
+        "base": str(base_dir),
+    }
+    if reason is not None:
+        args["reason"] = reason
+    if evidence is not None:
+        args["evidence"] = evidence
+    try:
+        text = _tool_recheck(args)
+    except WriteError as exc:
+        for diag in exc.diags:
+            print(f"  {diag.render()}")
+        print(f"FAILED: {len(exc.diags)} error(s)")
+        return 1
+    print(text)
     return 0

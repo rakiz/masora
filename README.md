@@ -41,7 +41,8 @@ leaves the code untouched.
    and merges into `main`.
 5. **Recall** — later sessions query the base: `masora mcp` serves the write
    and recall tools (`note`, `verify`, `doubt`, `undoubt`, `refute`,
-   `unrefute`, `search`, `explain`, `history`, `list_stale`) over MCP stdio,
+   `unrefute`, `search`, `explain`, `history`, `recheck`, `list_stale`) over
+   MCP stdio,
    and `masora search [<base-dir>]
    <query>` reads the index from the CLI — matching summaries, statements
    and each claim's `questions`/`keywords` (the matched lines are shown on
@@ -64,6 +65,7 @@ masora compact <base-dir>  # drop pure history per lineage, fold-verified; --reh
 masora sync              # plan the publication of pending events (exit 3); add --yes to publish: one branch + one PR
 masora explain <base-dir> <lineage-ulid>  # the complete story of ONE lineage, statuses included
 masora history <base-dir> <lineage-ulid>  # the EXHAUSTIVE event chain of ONE lineage (every event, refuted content included)
+masora recheck <base-dir> <id> --verdict verify  # guided re-verification of ONE claim version: fresh evidence collected mechanically, ONE event appended
 masora mcp               # run the MCP stdio server — register it in your MCP client's config
 masora skill install     # install the agent rules into your skills mechanism (Claude Code, opencode)
 masora hook install      # install the SessionStart freshness hook (background pull + re-index, silent failure)

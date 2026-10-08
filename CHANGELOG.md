@@ -6,6 +6,39 @@
       the current state only (release-notes style); the history of how the
       project got there lives between released versions. -->
 
+## [Unreleased]
+
+### Added
+
+- **Wave 4: the `recheck` tool** (DESIGN-replay-recheck-same-as.md §3.2 —
+  guided re-verification of ONE claim version against the CURRENT checkout +
+  graph; the MCP surface is now eleven tools): `recheck` collects the fresh
+  evidence mechanically — anchor fingerprints (drift → `E-MCP-DRIFT` refusing
+  BOTH verdicts, owner decision §6.3: doubt vs a new claim version is the
+  agent's call with the diff in hand, never an auto-doubt), fresh neighbour
+  snapshots, and for a structural claim a replay of the recorded
+  `proof_query` through the Wave 1 adapter (match → verify allowed with the
+  replay evidence line; definitive mismatch/not_found → the VERIFY verdict
+  refused `E-MCP-REPLAY`, nothing written, doubt still allowed; provider
+  unavailable or tool unsupported → BOTH verdicts proceed via the honest
+  "proof not replayed" two-step) — then appends exactly ONE event via the
+  existing verify/doubt write path, same atomicity. verdict `verify` → a
+  fresh `.verify` (snapshots, `verified_at`, mechanical + agent evidence);
+  verdict `doubt` → a fresh `.doubt` targeting the displayed version's
+  newest active verify (reason mandatory). The agent decides the verdict —
+  never an auto-verdict. Id resolution per the history/explain precedent
+  (claim version ULID, lineage, any event ULID, unique prefix; unknown or
+  ambiguous → `E-HISTORY-UNKNOWN`). A thin CLI wrapper `masora recheck
+  <base-dir> <id> --verdict …` mirrors the tool (decision 2026-10-08,
+  history's precedent — one implementation, no parallel writer). No new
+  diagnostic codes (reuses `E-MCP-DRIFT`, `E-MCP-REPLAY`,
+  `E-HISTORY-UNKNOWN`; TROUBLESHOOTING rows extended to name recheck). The
+  evidence collection is factored into `_fresh_anchor_evidence`, shared by
+  `verify` and `recheck` — the two tools' verdicts stay honest in the same
+  way. (+13 tests.) (`masora/mcp.py`, `masora/cli.py`, `tests/test_mcp.py`,
+  docs/ARCHITECTURE.md, README.md, docs/AGENT_INSTRUCTIONS.md,
+  masora/skills/masora/SKILL.md, docs/TROUBLESHOOTING.md.)
+
 ## 0.8.1 — 2026-10-06
 
 ### Added

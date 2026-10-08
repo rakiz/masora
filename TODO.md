@@ -110,8 +110,30 @@ the wave; commit at the wave boundary, nothing pushed.
   config) + the refoundation runbook (explicit-confirm `reset
   --from-origin`; NEVER automatic — tamper evidence stays intact).
 - [ ] Deferred until ×10 base scale: probe-budget scaling (commit-graph
-  ancestry or recency-first with an old-lineage floor), real structural
-  replay scoped to the cppgraph integration, `history`/`recheck` tools.
+  ancestry or recency-first with an old-lineage floor). The other two
+  items of this block (structural replay, `history`/`recheck`) were
+  UN-DEFERRED 2026-10-08 (owner) → Phase 8.
+
+### Phase 8: verification loop closure (owner-un-deferred 2026-10-08)
+
+Rationale (owner): `verified` without a mechanically replayed proof has
+little value — the author validating their own claim is not proof. Replay
+costs once and runs at every use; deferring it grows the waste. Design:
+`docs/DESIGN-replay-recheck-same-as.md` (3 review rounds, owner-settled
+open questions recorded in its §6).
+
+- [ ] Wave 1 — replay provider + MCP `verify` integration (structural
+  proof replayed at verify; definitive mismatch refuses with
+  `E-MCP-REPLAY`; unavailable/unsupported keeps the honest two-step).
+- [ ] Wave 2 — check-side replay pass (`--repo`/`--replay`/`--no-replay`,
+  after `check_base`, warning-only mismatch `W-REPLAY-MISMATCH`; sync
+  never replays; `W-REPLAY` re-scoped to genuine unavailability).
+- [ ] Wave 3 — `history` MCP tool + CLI wrapper (exhaustive lineage chain).
+- [ ] Wave 4 — `recheck` MCP tool (guided re-verification; refuse on drift
+  `E-MCP-DRIFT`; never auto-doubt).
+- [ ] Wave 5 — `same-as` dedup event (prerequisites: cppgraph release
+  reading facts v4, index schema bump; aliased lineages hidden from search
+  with an omitted count, reachable on explicit demand).
 
 ### Phase 7: recall hygiene (owner-seeded 2026-10-06)
 

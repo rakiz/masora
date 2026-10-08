@@ -399,8 +399,30 @@ is the lineage's, never an empty render. An unknown id is
 Nothing is written, ever. The graph registry's sqlite handle (opened for
 the anchor states) is closed when the story is built. This promotes
 `explain (evidence-chain trace)` out of the TODO's out-of-scope list — the
-remaining advanced tools are `recheck` and `history` (`unrefute` has since
-shipped as the ninth MCP tool).
+remaining advanced tool is `recheck` (`unrefute` shipped as the ninth MCP
+tool, `history` as the tenth — see its row below).
+
+## History (`masora/history.py`, §6, FORMAT.md §6)
+
+`masora history <base-dir> <id>` and the `history` MCP tool render the
+EXHAUSTIVE event chain of ONE lineage — explain's full-audit sibling
+(explain renders the effective story; history renders everything): every
+version, verify, doubt, undoubt, refute and unrefute in ULID order, one
+block each (kind, id, targets with what they name, provenance, timestamps,
+reason, evidence, the activity treatment — `active` / `refuted by <ulid>` /
+`inactive (undoubted by …)` / `inactive (target … inactive)` — and, on a
+verify, explicit `doubted`/`refuted` markers), plus the folded status line
+(displayed version, verification; the resolution renders `not evaluated`
+with the fold's counterfactual labeled — history is provider-free, and an
+anchor-dependent resolution is never presented as fact; the one
+anchor-independent case, every version refuted, renders `none`). Read-only and
+provider-FREE: the state is computed fresh over the same fold machinery as
+explain (check_base gate, resolve_activity/fold_lineage — never the index),
+and anchor states render `not evaluated`, never guessed. The id may be the
+lineage ULID or any event ULID of the lineage; a unique lineage-id prefix
+resolves, an ambiguous prefix is refused with the candidates listed
+(`E-HISTORY-UNKNOWN`, the `E-EXPLAIN-UNKNOWN` precedent); a tombstoned
+lineage renders its tombstone (the events are gone — the render says so).
 
 ## Index and resolution (`masora/index.py`, `masora/gitctx.py`, `masora/resolve.py`, MASORA_DESIGN.md §6.2, §5.4, §8)
 
@@ -696,6 +718,7 @@ context per call — the server does no repo discovery):
 | `search` | `query` or `symbol` (mutually exclusive); optional `any_version`, `base`, `repo_root` | `query`: FTS over the index (auto-**built when missing**, never rebuilt when merely stale — the SessionStart hook owns freshness); a call WITHOUT `repo_root` reuses an existing code-repo-keyed index for the base when one exists (no duplicate base-keyed index, no second probe budget); `W-IDX-STALE` is surfaced in the result text; statuses rendered per lineage. Default filter: the displayed version of each matching lineage (the newest for `none` lineages); `any_version` searches ALL ACTIVE versions, each hit with its own git relation — refuted versions are never searched (a future `history` tool owns refuted archaeology). `symbol`: pure index lookup on the anchors' `identity` (exact SCIP string first, substring fallback) — hits render exactly like FTS hits. |
 | `list_stale` | optional `base`, `repo_root` | Two labeled lists (§12.16(f)/(g)): `re-check (N):` — stale/restored/unknown lineages plus `degraded` context ordering (actionable: worth re-verifying on this checkout) — and `not applicable here (N):` — off-version lineages (the knowledge lives on another version line); `no stale lineages` when both are empty. |
 | `explain` | `lineage`; optional `base`, `repo_root` | The fresh one-lineage story (E-EXPLAIN-UNKNOWN on an unknown id); with a repo the git context is re-derived live with a fresh probe budget and surfaced — the `off-version:` field, the `context:` ordering line and per-claim `[established: <relation>]` markers. |
+| `history` | `id`; optional `base`, `repo_root` (`repo_root` is base-RESOLUTION context only — history never opens the graph provider) | The EXHAUSTIVE event chain of ONE lineage — every version, verify, doubt, undoubt, refute and unrefute in ULID order, one block each with its own activity treatment (`active` / `refuted by <ulid>` / `inactive (…)`) and per-verify `doubted`/`refuted` markers, plus the folded status line (displayed version, verification; resolution renders `not evaluated` with the counterfactual labeled, `none` when every version is refuted) as the footer; anchor states render `not evaluated`. Read-only, computed fresh over the fold — never the index, no provider. The id may be the lineage ULID or any event ULID of the lineage; a unique lineage-id prefix resolves, an ambiguous prefix returns the candidates; unknown → `E-HISTORY-UNKNOWN`. |
 
 The write path (`masora/write.py`) is shared by all SIX write tools:
 `resolve_base()` honours an explicit `base` parameter first (a caller-provided

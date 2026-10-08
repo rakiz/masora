@@ -39,7 +39,30 @@ same-as (TODO.md: deferred-until-×10 block + §12 item 6, owner un-deferred
   summary recorded in DESIGN §2.3/ARCHITECTURE; zero-structural-claims check
   with a discovered store prints the replay line, not the false standalone
   line. Suite green (952 passed), ruff check + format green.
-  Next: Wave 3 (`history`).
+- [x] Wave 3 — `history`: DONE 2026-10-08. New `masora/history.py`
+  (`history_lineage`, exhaustive sibling of explain: every event of one
+  lineage ULID-ordered, one block each with activity treatment active /
+  refuted-by / inactive-with-why, per-verify doubted/refuted markers, folded
+  status footer; provider-FREE — anchors render "not evaluated"; event-ULID
+  and unique lineage-prefix resolution; ambiguous prefix refused with
+  candidates; tombstoned lineage renders its tombstone). New
+  `E-HISTORY-UNKNOWN` + TROUBLESHOOTING row. `history` MCP tool (TOOLS +
+  dispatch; `repo_root` is base-resolution context only) and `masora
+  history <base-dir> <id>` CLI wrapper. Docs: ARCHITECTURE.md (history
+  section + tool-table row; tenth-tool note), README tool list + quick
+  start, AGENT_INSTRUCTIONS + packaged skill history bullets, search
+  descriptions now say "the history tool owns refuted archaeology" (no
+  longer "a future history tool"). Tests: tests/test_history.py (11) +
+  4 MCP tests incl. CLI/MCP parity and the handshake tool list. Review
+  fixes applied 2026-10-08: footer never presents resolve_lineage's
+  counterfactual resolution as fact — no provider renders `resolution:
+  not evaluated (no provider; counterfactual fold resolution: …)`, the
+  anchor-independent all-refuted case renders `none` (tool description +
+  ARCHITECTURE updated; the old quirk-locking test replaced); private
+  explain/checker helper imports kept with the deliberate-sharing comment
+  (house idiom, cf. compact.py/gc.py); inline checker import hoisted to
+  module top. Suite green (967 passed), ruff check + format green.
+  Next: Wave 4 (`recheck`).
 
 Previous wave: Phase 7 (recall hygiene) — COMMITTED as 77e3df5 and
 released in 0.8.1 (verified against `git log` 2026-10-08; the earlier

@@ -28,6 +28,10 @@ The `masora` MCP server (`masora mcp`) exposes eight tools:
 - `explain` — the complete story of ONE lineage, statuses included: the
   fresh fold, the effective version, the event chain and the active
   verify's evidence.
+- `history` — the EXHAUSTIVE event chain of ONE lineage: every event (the
+  refuted versions and lifted doubts explain hides stay visible), each with
+  its own activity treatment, plus the folded status footer. Audit-grade;
+  read-only, no graph needed.
 
 ## Search before investigating
 

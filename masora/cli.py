@@ -20,6 +20,7 @@ from .doctor import run as run_doctor
 from .explain import ExplainError, explain_lineage
 from .facts import run as run_facts
 from .gc import run as run_gc
+from .history import HistoryError, history_lineage
 from .hook import run as run_hook
 from .index import (
     IndexingError,
@@ -50,7 +51,17 @@ from .sync import run as run_sync
 from .union import run as run_union
 from .write import WriteError, auto_base, origin_state
 
-BASE_COMMANDS = ("check", "gc", "compact", "index", "search", "explain", "reset", "union")
+BASE_COMMANDS = (
+    "check",
+    "gc",
+    "compact",
+    "index",
+    "search",
+    "explain",
+    "history",
+    "reset",
+    "union",
+)
 
 
 def _configured_base_hint() -> Path | None:
@@ -415,7 +426,7 @@ def main(argv: list[str] | None = None) -> int:
         description="Exit codes: 0 results or no match, 1 errors (no/unusable index), 2 invalid query syntax."
         " The default result filter keeps each matching lineage's DISPLAYED version (the newest"
         " for resolution-none lineages); --any-version searches ALL ACTIVE versions instead,"
-        " each hit with its own git relation — refuted versions are never searched (a future"
+        " each hit with its own git relation — refuted versions are never searched (the"
         " history tool owns refuted archaeology). The `*` query enumerates every indexed lineage."
         " Prints W-IDX-STALE when the base or code state moved since the build, or events were written after it.",
     )
@@ -454,7 +465,7 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="search every ACTIVE version instead of only the displayed ones — for archaeology"
         " of knowledge established on other release lines; each hit carries the hit version's"
-        " own git relation. Refuted versions are never searched (a future history tool owns"
+        " own git relation. Refuted versions are never searched (the history tool owns"
         " refuted archaeology)",
     )
     explain = sub.add_parser(
@@ -477,12 +488,28 @@ def main(argv: list[str] | None = None) -> int:
         help="path to the code repo checkout the anchors are matched against (default: no"
         " provider — anchor states report unknown)",
     )
+    history = sub.add_parser(
+        "history",
+        help="the EXHAUSTIVE event chain of ONE lineage (every event, statuses included)",
+        description="Exit codes: 0 rendered, 1 errors (unknown or ambiguous id"
+        " E-HISTORY-UNKNOWN, a non-base root E-NOT-A-BASE, a broken base's own errors)."
+        " Renders every version, verify, doubt, undoubt, refute and unrefute in ULID"
+        " order, one block each with its own activity treatment, plus the folded status"
+        " line as the footer. Read-only, provider-free — anchors report 'not evaluated'."
+        " Nothing is written, ever.",
+    )
+    history.add_argument("base_dir", type=Path, help="path to the Masora base directory")
+    history.add_argument(
+        "lineage_id",
+        help="the lineage ULID, or any event ULID of the lineage (a unique lineage-id"
+        " prefix resolves; an ambiguous prefix returns the candidates)",
+    )
     sub.add_parser(
         "mcp",
         help="run the MCP stdio server (MASORA_DESIGN.md §10.4)",
         description="Hand-rolled minimal MCP server over stdio: newline-delimited JSON-RPC 2.0,"
         f" protocol version {PROTOCOL_VERSION} (negotiated: the result always carries it), tools only — note, verify,"
-        " doubt, undoubt, refute, unrefute, search, list_stale, explain. Responses go to stdout; protocol anomalies"
+        " doubt, undoubt, refute, unrefute, search, list_stale, explain, history. Responses go to stdout; protocol anomalies"
         " to stderr (W-MCP-PROTO); the loop survives malformed input.",
     )
     facts = sub.add_parser(
@@ -672,6 +699,8 @@ def main(argv: list[str] | None = None) -> int:
         return _run_search(args.base_dir, args.query, args.repo, args.any_version, args.symbol)
     if args.command == "explain":
         return _run_explain(args.base_dir, args.lineage_id, args.repo)
+    if args.command == "history":
+        return _run_history(args.base_dir, args.lineage_id)
     if args.command == "mcp":
         return run_mcp()
     if args.command == "facts":
@@ -903,6 +932,22 @@ def _run_explain(base_dir: Path, lineage_id: str, repo: Path | None) -> int:
     try:
         block = explain_lineage(base_dir, lineage_id, repo)
     except ExplainError as exc:
+        for diag in exc.diags:
+            print(f"  {diag.render()}")
+        print(f"FAILED: {len(exc.diags)} error(s)")
+        return 1
+    print(block)
+    return 0
+
+
+def _run_history(base_dir: Path, lineage_id: str) -> int:
+    print(f"masora history {base_dir} {lineage_id}")
+    if not base_dir.is_dir():
+        print(f"masora history: base directory does not exist: {base_dir}", file=sys.stderr)
+        return 1
+    try:
+        block = history_lineage(base_dir, lineage_id)
+    except HistoryError as exc:
         for diag in exc.diags:
             print(f"  {diag.render()}")
         print(f"FAILED: {len(exc.diags)} error(s)")

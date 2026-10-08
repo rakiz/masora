@@ -13,7 +13,7 @@ from itertools import pairwise
 from pathlib import Path
 
 import pytest
-from helpers import SHA, ULID_L1, make_claim, make_verify, write_event, write_graph_db
+from helpers import SHA, ULID_L1, make_claim, make_doubt, make_verify, write_event, write_graph_db
 
 from masora.audit import STATEMENT_MAX
 from masora.checker import check_base
@@ -232,6 +232,7 @@ def test_handshake_tools_list_shape(server):
         "search",
         "list_stale",
         "explain",
+        "history",
     ]
     schemas = {tool["name"]: tool["inputSchema"] for tool in listing["result"]["tools"]}
     assert schemas["note"]["required"] == ["statement", "summary", "repo_root"]
@@ -242,6 +243,7 @@ def test_handshake_tools_list_shape(server):
     assert schemas["unrefute"]["required"] == ["id", "reason", "repo_root"]
     assert schemas["search"]["required"] == []
     assert schemas["list_stale"]["required"] == []
+    assert schemas["history"]["required"] == ["id"]
     assert all(schema["additionalProperties"] is False for schema in schemas.values())
 
 
@@ -1633,6 +1635,97 @@ def test_explain_tool_unknown_lineage_is_a_clean_error(server, code_repo, base):
 
     assert is_error is True
     assert "E-EXPLAIN-UNKNOWN" in text
+
+
+def tmp_story_base(base: Path) -> Path:
+    """A small story base (one lineage: founder claim + active verify)."""
+    story = base.parent / "history-story"
+    story.mkdir()
+    (story / "base.toml").write_text('name = "b"\ncode_remotes = []\n', encoding="utf-8")
+    write_event(story, "2026-09/x/01J8Z3K0000000000000000000.claim.md", make_claim(ULID_L1))
+    write_event(
+        story,
+        "2026-09/x/01J8Z3K0000000000000000001.verify.md",
+        make_verify("01J8Z3K0000000000000000001", ULID_L1, ULID_L1, evidence=["replay: 3 edges"]),
+    )
+    return story
+
+
+V2_ID = "01J8Z3K0000000000000000005"
+
+
+def test_history_tool_renders_the_exhaustive_chain(server, code_repo, base):
+    """The exhaustive sibling: every event renders — the refuted content
+    explain hides stays visible here, with per-event activity treatment."""
+    repo, _head = code_repo
+    story = tmp_story_base(base)
+    write_event(
+        story,
+        "2026-09/x/01J8Z3K0000000000000000005.claim.md",
+        make_claim(V2_ID, lineage=ULID_L1, reason="v2"),
+    )
+    write_event(
+        story,
+        "2026-09/x/01J8Z3K0000000000000000007.refute.md",
+        make_doubt("01J8Z3K0000000000000000007", ULID_L1, V2_ID, kind="refute", reason="Wrong."),
+    )
+    server.ready()
+
+    text, is_error = server.tool(
+        "history", {"id": ULID_L1, "repo_root": str(repo), "base": str(story)}
+    )
+
+    assert is_error is False
+    assert f"history {ULID_L1} (4 events, oldest first):" in text
+    assert f"  {V2_ID} claim" in text
+    assert "activity: refuted by 01J8Z3K0000000000000000007" in text
+    assert "  folded status:" in text
+    assert f"displayed version: {ULID_L1}" in text
+    # provider-free: no graph was opened for the render
+    assert "anchors: 1 (not evaluated — history is provider-free)" in text
+
+
+def test_history_tool_unknown_id_is_a_clean_error(server, code_repo, base):
+    repo, _head = code_repo
+    server.ready()
+
+    text, is_error = server.tool(
+        "history", {"id": "01J8Z3K0000000000000000009", "repo_root": str(repo), "base": str(base)}
+    )
+
+    assert is_error is True
+    assert "E-HISTORY-UNKNOWN" in text
+
+
+def test_history_tool_ambiguous_prefix_lists_candidates(server, code_repo, base):
+    repo, _head = code_repo
+    story = tmp_story_base(base)
+    write_event(
+        story,
+        "2026-09/y/01J8Z3K000000000000000000A.claim.md",
+        make_claim("01J8Z3K000000000000000000A"),
+    )
+    server.ready()
+
+    text, is_error = server.tool(
+        "history", {"id": "01J8Z3K00000000000000000", "repo_root": str(repo), "base": str(story)}
+    )
+
+    assert is_error is True
+    assert "E-HISTORY-UNKNOWN" in text
+    assert ULID_L1 in text and "01J8Z3K000000000000000000A" in text
+
+
+def test_history_tool_needs_no_repo(server, code_repo, base):
+    """history is provider-free: base resolution alone is enough (the id
+    parameter names the lineage; no graph store is ever consulted)."""
+    story = tmp_story_base(base)
+    server.ready()
+
+    text, is_error = server.tool("history", {"id": ULID_L1, "base": str(story)})
+
+    assert is_error is False
+    assert f"history {ULID_L1}" in text
 
 
 def test_explain_tool_and_cli_output_agree(server, code_repo, tmp_path, capsys):

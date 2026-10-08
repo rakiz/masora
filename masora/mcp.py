@@ -32,6 +32,7 @@ from .diagnostics import (
     Diag,
 )
 from .explain import ExplainError, explain_lineage
+from .history import HistoryError, history_lineage
 from .index import (
     IndexingError,
     _open_index,
@@ -740,6 +741,20 @@ def _tool_explain(args: dict) -> str:
         raise WriteError(*exc.diags) from exc
 
 
+def _tool_history(args: dict) -> str:
+    lineage = _req_str(args, "id")
+    # repo_root is base-RESOLUTION context only (the client passes repo
+    # context per call) — history never opens a provider: the chain is
+    # computed over the fold, anchor states render "not evaluated".
+    repo_value = _opt_str(args, "repo_root")
+    repo_root = Path(repo_value) if repo_value else None
+    base_dir = resolve_base(repo_root, _opt_str(args, "base"))
+    try:
+        return history_lineage(base_dir, lineage)
+    except HistoryError as exc:
+        raise WriteError(*exc.diags) from exc
+
+
 def _tool_list_stale(args: dict) -> str:
     db, _repo = _read_index_context(args)
     conn = _open_index(db)
@@ -1115,7 +1130,7 @@ TOOLS = [
             " Default filter: the DISPLAYED version of each matching lineage (the newest for"
             " resolution-none lineages); the explicit any_version mode searches ALL ACTIVE"
             " versions — archaeology of off-train knowledge, each hit with its own context."
-            " Refuted versions are never searched (a future history tool owns refuted"
+            " Refuted versions are never searched (the history tool owns refuted"
             " archaeology)."
         ),
         "inputSchema": _schema(
@@ -1140,7 +1155,7 @@ TOOLS = [
                     "description": "search ALL ACTIVE versions instead of only the displayed"
                     " ones — for archaeology of knowledge established on other release lines;"
                     " each hit reports the hit version's own git relation. Refuted versions are"
-                    " never searched (a future history tool owns refuted archaeology)",
+                    " never searched (the history tool owns refuted archaeology)",
                 },
                 **{k: v for k, v in _BASE_PROPS.items() if k != "repo_root"},
                 "repo_root": _str(
@@ -1189,6 +1204,35 @@ TOOLS = [
             ["lineage"],
         ),
     },
+    {
+        "name": "history",
+        "description": (
+            "The EXHAUSTIVE event chain of ONE lineage — explain's full-audit sibling"
+            " (explain renders the effective story; history renders everything): every"
+            " version, verify, doubt, undoubt, refute and unrefute in ULID order, one"
+            " block each with its own activity treatment (active / refuted by / inactive),"
+            " per-verify doubted/refuted markers and the folded status line (displayed"
+            " version, verification; resolution rendered 'not evaluated' with the"
+            " counterfactual labeled — history is provider-free, never a guess) as the"
+            " footer. Read-only, computed fresh"
+            " over the fold — never the index, no provider needed; anchor states render"
+            ' "not evaluated", never guessed. The id may be the lineage ULID or any event'
+            " ULID of the lineage; a unique lineage-id prefix resolves, an ambiguous"
+            " prefix returns the candidates (E-HISTORY-UNKNOWN)."
+        ),
+        "inputSchema": _schema(
+            {
+                "id": _str(description="the lineage ULID, or any event ULID of the lineage"),
+                "repo_root": _str(
+                    description="path to the code repo checkout — used ONLY to resolve the"
+                    " base (the client passes repo context per call); history never opens"
+                    " the graph provider"
+                ),
+                **{k: v for k, v in _BASE_PROPS.items() if k != "repo_root"},
+            },
+            ["id"],
+        ),
+    },
 ]
 
 _TOOL_BY_NAME = {
@@ -1201,6 +1245,7 @@ _TOOL_BY_NAME = {
     "search": _tool_search,
     "list_stale": _tool_list_stale,
     "explain": _tool_explain,
+    "history": _tool_history,
 }
 
 

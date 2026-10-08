@@ -1974,3 +1974,154 @@ def test_unrefute_post_check_failure_writes_nothing(server, code_repo, base, mon
     assert exc.value.code == "E-DUP-ID"
     assert list(base.rglob("*.md")) == existing
     assert not list(base.rglob("*.tmp"))
+
+
+def structural_note_args(repo: Path, base_dir: Path | None, **overrides) -> dict:
+    args = note_args(
+        repo,
+        base_dir,
+        summary="Engine::start calls stop and tick",
+        anchors=[SYM_A],
+        **{"class": "structural"},
+        **overrides,
+    )
+    return args
+
+
+def make_proof_query(
+    symbol: str = SYM_A, op: str = "set-equality", value=None, tool: str = "cppgraph.what_it_calls"
+) -> dict:
+    return {
+        "tool": tool,
+        "args": {"symbol": symbol},
+        "expect": {
+            "op": op,
+            "value": [SYM_B, SYM_C] if value is None else value,
+        },
+        "provider_version": "cppgraph 0.1.0",
+    }
+
+
+def test_verify_structural_target_replays_proof_and_records_replay_evidence(
+    server, code_repo, base
+):
+    """A matching graph store: the verify proceeds, the evidence records the
+    replay line, and the 'proof not replayed' qualifier is gone."""
+    repo, head = code_repo
+    server.ready()
+    note_text, is_error = server.tool(
+        "note", structural_note_args(repo, base, proof_query=make_proof_query())
+    )
+    assert is_error is False
+    uid = note_text.splitlines()[1].split()[1]
+    text, is_error = server.tool(
+        "verify", {"id": uid, "evidence": ["x"], "repo_root": str(repo), "base": str(base)}
+    )
+    assert is_error is False
+    rel = text.splitlines()[0].removeprefix("wrote ")
+    data = load_frontmatter((base / rel).read_text(encoding="utf-8"), rel)
+    assert f"replay cppgraph.what_it_calls {head}: match (2 symbols)" in data["evidence"]
+    assert not any("proof not replayed" in line for line in data["evidence"])
+    assert "proof replayed:" in text
+    assert check_base(base).errors == []
+
+
+def test_verify_structural_replay_mismatch_refuses_and_writes_nothing(server, code_repo, base):
+    """Definitive mismatch → E-MCP-REPLAY hard refusal with the diff; the
+    verify event is never written (FORMAT.md §6 atomicity)."""
+    repo, _head = code_repo
+    server.ready()
+    note_text, _ = server.tool(
+        "note",
+        structural_note_args(
+            repo,
+            base,
+            proof_query=make_proof_query(value=[SYM_B]),  # the graph has 2 callees
+        ),
+    )
+    uid = note_text.splitlines()[1].split()[1]
+    text, is_error = server.tool(
+        "verify", {"id": uid, "evidence": ["x"], "repo_root": str(repo), "base": str(base)}
+    )
+    assert is_error is True
+    assert "E-MCP-REPLAY" in text and "mismatch" in text
+    assert str([SYM_B]) in text  # the expected-vs-got diff is in the refusal
+    assert not list(base.rglob("*.verify.md"))
+
+
+def test_verify_structural_replay_not_found_refuses(server, code_repo, base):
+    """not_found is definitive too: the queried symbol is absent from the
+    store → refusal, nothing written."""
+    repo, _head = code_repo
+    server.ready()
+    note_text, _ = server.tool(
+        "note",
+        structural_note_args(
+            repo,
+            base,
+            proof_query=make_proof_query(symbol="scip-clang cxx . . mongo/Gone#nope()."),
+        ),
+    )
+    uid = note_text.splitlines()[1].split()[1]
+    text, is_error = server.tool(
+        "verify", {"id": uid, "evidence": ["x"], "repo_root": str(repo), "base": str(base)}
+    )
+    assert is_error is True
+    assert "E-MCP-REPLAY" in text and "not_found" in text
+    assert not list(base.rglob("*.verify.md"))
+
+
+def test_verify_structural_unsupported_tool_keeps_honest_two_step(server, code_repo, base):
+    """A registered-prefix tool outside the v1 replay whitelist (e.g. a legacy
+    `cppgraph.calls` proof_query) NEVER refuses — the verify proceeds with the
+    explicit 'proof not replayed' evidence line."""
+    repo, _head = code_repo
+    server.ready()
+    note_text, is_error = server.tool(
+        "note",
+        structural_note_args(repo, base, proof_query=make_proof_query(tool="cppgraph.calls")),
+    )
+    assert is_error is False
+    uid = note_text.splitlines()[1].split()[1]
+    text, is_error = server.tool(
+        "verify", {"id": uid, "evidence": ["x"], "repo_root": str(repo), "base": str(base)}
+    )
+    assert is_error is False
+    rel = text.splitlines()[0].removeprefix("wrote ")
+    data = load_frontmatter((base / rel).read_text(encoding="utf-8"), rel)
+    assert any("proof not replayed" in line for line in data["evidence"])
+    assert not any("replay cppgraph" in line for line in data["evidence"])
+    assert "proof not replayed" in text
+    assert check_base(base).errors == []
+
+
+def test_replay_proof_unavailable_registry_takes_the_two_step_branch():
+    """`unavailable` never refuses: `_replay_proof` returns no evidence and no
+    refusal, so the verify proceeds with the 'proof not replayed' line. A
+    server-level drill is impossible by construction — an unanchored
+    structural claim is schema-rejected (E-ANCHOR), and an anchored one needs
+    the graph for fingerprints first (E-MCP-GRAPH)."""
+    from masora import providers
+    from masora.mcp import _replay_proof
+
+    registry = providers.cppgraph_registry(Path("/nowhere"), no_cppgraph=False)
+    assert registry.available is False
+    evidence, refusal = _replay_proof(registry, make_proof_query())
+    assert evidence is None and refusal is None
+
+
+def test_verify_semantic_target_is_never_replayed(server, code_repo, base):
+    """Semantic targets: unchanged — no replay, no refusal, no two-step line."""
+    repo, _head = code_repo
+    server.ready()
+    note_text, _ = server.tool("note", note_args(repo, base))
+    uid = note_text.splitlines()[1].split()[1]
+    text, is_error = server.tool(
+        "verify",
+        {"id": uid, "evidence": ["I read the code"], "repo_root": str(repo), "base": str(base)},
+    )
+    assert is_error is False
+    rel = text.splitlines()[0].removeprefix("wrote ")
+    data = load_frontmatter((base / rel).read_text(encoding="utf-8"), rel)
+    assert data["evidence"] == ["I read the code"]
+    assert "proof" not in text

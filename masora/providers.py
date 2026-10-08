@@ -55,6 +55,27 @@ class Resolution:
     candidates: tuple[str, ...] = ()
 
 
+# The v1 replay whitelist (DESIGN-replay-recheck-same-as.md §2.3): named after
+# cppgraph's REAL read-only surface. `find`-style lookups are capped and can be
+# ambiguous above the resolve cap, so they are not replayable; a stored
+# `proof_query.tool` outside this set reports `unsupported` and flows through
+# the honest two-step, never a refusal.
+REPLAY_TOOLS = frozenset({"cppgraph.who_calls", "cppgraph.what_it_calls"})
+
+
+@dataclass(frozen=True)
+class ReplayResult:
+    """`replay(tool, args, expect)` outcome (DESIGN-replay-recheck-same-as.md §2.3).
+
+    `result` is the normalized result set (exact SCIP symbol strings, set
+    semantics), present whenever the query actually evaluated over a
+    discovered store — None for `unavailable`/`unsupported`/`not_found`.
+    """
+
+    outcome: str  # match | mismatch | not_found | unavailable | unsupported
+    result: frozenset[str] | None = None
+
+
 @dataclass(frozen=True)
 class GraphHandle:
     """Read-only handle over one graph.db: provenance + provenance meta."""
@@ -98,6 +119,36 @@ class CppgraphRegistry:
         if self._handle is None:
             return None
         return resolve_identity(self._handle, ref)
+
+    def replay(self, tool: str, args: dict, expect: dict) -> ReplayResult:
+        """§11 `replay(tool, args, expect)` for structural proof queries (DESIGN-replay-recheck-same-as.md §2.3).
+
+        Reads the graph store DIRECTLY — uncapped, test callers included — so
+        the replayed result covers the same edge universe the fingerprints
+        hash. `not_found` when the queried symbol is absent from the store
+        (a definitive failure at verify time); `unsupported` for a registered
+        prefix whose query this provider does not implement; `unavailable`
+        when no graph store is open. Comparison per FORMAT.md §4 `expect.op`.
+        """
+        if self._handle is None:
+            return ReplayResult("unavailable")
+        if tool not in REPLAY_TOOLS:
+            return ReplayResult("unsupported")
+        symbol = args.get("symbol")
+        if not isinstance(symbol, str) or not symbol:
+            return ReplayResult("unsupported")
+        row = self._handle.conn.execute(
+            "SELECT id FROM symbols WHERE symbol = ?", (symbol,)
+        ).fetchone()
+        if row is None:
+            return ReplayResult("not_found")
+        if tool == "cppgraph.who_calls":
+            result = callers_of(self._handle, row[0])
+        else:
+            result = callees_of(self._handle, row[0])
+        if expect_holds(expect, result):
+            return ReplayResult("match", result)
+        return ReplayResult("mismatch", result)
 
     def close(self) -> None:
         if self._handle is not None:
@@ -277,6 +328,51 @@ def cppgraph_registry(
         return edge_snapshot_of(handle, identity)
 
     return CppgraphRegistry(fingerprint, edge_snapshot, db, commit, None, handle)
+
+
+def _calls_neighbours(handle: GraphHandle, symbol_id: int, *, incoming: bool) -> frozenset[str]:
+    """Distinct SCIP strings on the other end of the symbol's `calls` edges.
+
+    `incoming=True` (who_calls) yields the CALLERS (`dst_id = symbol`, other
+    ends are `src_id`); `incoming=False` (what_it_calls) yields the CALLEES —
+    the same sorted callee universe `_edge_set_hash` hashes. Direct store read:
+    no cap, no test filtering, no default limit.
+    """
+    other, column = ("src_id", "dst_id") if incoming else ("dst_id", "src_id")
+    rows = handle.conn.execute(
+        f"SELECT DISTINCT s.symbol FROM edges e JOIN symbols s ON s.id = e.{other}"
+        f" WHERE e.kind = 'calls' AND e.{column} = ?",
+        (symbol_id,),
+    ).fetchall()
+    return frozenset(row[0] for row in rows)
+
+
+def callers_of(handle: GraphHandle, symbol_id: int) -> frozenset[str]:
+    """`cppgraph.who_calls` normalizer: the set of caller SCIP strings (§2.3)."""
+    return _calls_neighbours(handle, symbol_id, incoming=True)
+
+
+def callees_of(handle: GraphHandle, symbol_id: int) -> frozenset[str]:
+    """`cppgraph.what_it_calls` normalizer: the set of callee SCIP strings (§2.3)."""
+    return _calls_neighbours(handle, symbol_id, incoming=False)
+
+
+def expect_holds(expect: dict, result: frozenset[str]) -> bool:
+    """FORMAT.md §4 `expect` comparison over the normalized symbol set.
+
+    `set-equality` — exact set match; `count` — cardinality; `superset` —
+    every expected string is in the result. A malformed `expect` cannot reach
+    this (E-PROOFQUERY gates it at write/check time); it compares as False.
+    """
+    op = expect.get("op")
+    value = expect.get("value")
+    if op == "set-equality":
+        return isinstance(value, list) and result == frozenset(value)
+    if op == "count":
+        return isinstance(value, int) and not isinstance(value, bool) and len(result) == value
+    if op == "superset":
+        return isinstance(value, list) and frozenset(value) <= result
+    return False
 
 
 def resolve_identity(handle: GraphHandle, ref: str) -> Resolution:

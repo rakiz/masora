@@ -452,3 +452,88 @@ def test_symbol_format_mismatch_degrades_to_unknown_not_raise(tmp_path):
     assert registry.reason is not None and "re-index" in registry.reason
     # the unavailability path: unknown shadows rather than raising
     assert registry.resolve(SYM_A) is None
+
+
+def test_replay_who_calls_returns_the_full_caller_set(tmp_path):
+    repo, head = make_repo(tmp_path)
+    # test-named callers included, no cap: the replay universe is the store's
+    # full `calls` edge set, exactly what the edge fingerprint hashes
+    write_current_graph(
+        repo,
+        head,
+        symbols={
+            SYM_A: ("mongo/engine.cpp", 1, 4),
+            SYM_B: ("mongo/engine.cpp", 5, 6),
+            SYM_C: ("mongo/engine.cpp", 7, 8),
+            "scip-clang cxx . . mongo/Engine_test#start_bringup().": (
+                "mongo/engine_test.cpp",
+                0,
+                3,
+            ),
+        },
+        calls=[(SYM_B, SYM_A), (SYM_C, SYM_A), (SYM_B, SYM_A)],
+    )
+    registry = cppgraph_registry(repo)
+    result = registry.replay(
+        "cppgraph.who_calls",
+        {"symbol": SYM_A},
+        {"op": "set-equality", "value": [SYM_B, SYM_C]},
+    )
+    assert result.outcome == "match"
+    assert result.result == frozenset({SYM_B, SYM_C})
+
+
+def test_replay_what_it_calls_returns_the_full_callee_set(tmp_path):
+    repo, head = make_repo(tmp_path)
+    write_current_graph(repo, head, calls=[(SYM_A, SYM_B), (SYM_A, SYM_C)])
+    registry = cppgraph_registry(repo)
+    result = registry.replay(
+        "cppgraph.what_it_calls",
+        {"symbol": SYM_A},
+        {"op": "count", "value": 2},
+    )
+    assert result.outcome == "match"
+    assert result.result == frozenset({SYM_B, SYM_C})
+
+
+def test_replay_outcome_matrix(tmp_path):
+    repo, head = make_repo(tmp_path)
+    write_current_graph(repo, head, calls=[(SYM_A, SYM_B)])
+    registry = cppgraph_registry(repo)
+    # set-equality mismatch: the expected callee is absent from the graph
+    mismatch = registry.replay(
+        "cppgraph.what_it_calls",
+        {"symbol": SYM_A},
+        {"op": "set-equality", "value": [SYM_C]},
+    )
+    assert mismatch.outcome == "mismatch"
+    assert mismatch.result == frozenset({SYM_B})
+    # superset holds over a subset of the result
+    superset = registry.replay(
+        "cppgraph.what_it_calls",
+        {"symbol": SYM_A},
+        {"op": "superset", "value": [SYM_B]},
+    )
+    assert superset.outcome == "match"
+    # not_found: the queried symbol is not in the store (definitive)
+    missing = registry.replay(
+        "cppgraph.who_calls",
+        {"symbol": "scip-clang cxx . . mongo/Gone#nope()."},
+        {"op": "count", "value": 0},
+    )
+    assert missing.outcome == "not_found"
+    # unsupported: registered prefix, query outside the v1 whitelist
+    legacy = registry.replay(
+        "cppgraph.calls", {"symbol": SYM_A}, {"op": "set-equality", "value": [SYM_B]}
+    )
+    assert legacy.outcome == "unsupported"
+
+
+def test_replay_unavailable_without_graph(tmp_path):
+    repo, _head = make_repo(tmp_path)
+    registry = cppgraph_registry(repo, no_cppgraph=True)
+    result = registry.replay(
+        "cppgraph.who_calls", {"symbol": SYM_A}, {"op": "set-equality", "value": []}
+    )
+    assert result.outcome == "unavailable"
+    assert result.result is None

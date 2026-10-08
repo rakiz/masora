@@ -949,7 +949,12 @@ SPEC.md). Items 6 and 8 remain postponed.
     (W-SKEW + the `targets`-after-`id` warning) with the tier-2 ordering
     caveat stated — no synchronization mechanism in v1; a structural
     verification states "proof not replayed" explicitly (the honest two-step,
-    real replay scoped to the cppgraph integration).
+    real replay scoped to the cppgraph integration). SUPERSEDED AT VERIFY TIME
+    (2026-10-08): the `verify` MCP tool now replays the recorded proof_query
+    against the discovered graph store and refuses a definitive failure
+    (E-MCP-REPLAY); the honest two-step remains only for an unavailable
+    provider or a non-replayable recorded tool — see
+    docs/DESIGN-replay-recheck-same-as.md §2.3.
 
 Non-blocking refinements recorded from the design review (not Phase 1 scope):
 computed-status presentation matrix (`current + suspect`, `stale + suspect`,

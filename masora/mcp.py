@@ -24,6 +24,7 @@ from .diagnostics import (
     E_MCP_DRIFT,
     E_MCP_GRAPH,
     E_MCP_HUMAN,
+    E_MCP_REPLAY,
     E_MCP_UNKNOWN_ID,
     W_IDX_STALE,
     W_MCP_PROTO,
@@ -59,6 +60,10 @@ from .write import (
 PROTOCOL_VERSION = "2025-06-18"
 SERVER_NAME = "masora"
 SERVER_VERSION = "0.1.0"
+
+# The E-MCP-REPLAY refusal's got-list names at most this many symbols (always
+# with the total count) — a large result set must not bloat the tool output.
+REPLAY_DIFF_CAP = 8
 
 
 def _req_str(args: dict, name: str) -> str:
@@ -447,6 +452,8 @@ def _tool_verify(args: dict) -> str:
 
     snapshots: dict = {}
     graph_commit = None
+    structural_target = claim.record.claim_class == "structural"
+    replay_evidence: str | None = None
     if not claim.record.unanchored:
         registry = _open_registry(repo_root)
         try:
@@ -473,6 +480,10 @@ def _tool_verify(args: dict) -> str:
                     )
                 snapshots[anchor.identity] = snapshot
             graph_commit = registry.graph_commit
+            if structural_target:
+                replay_evidence, refusal = _replay_proof(registry, claim.record.proof_query)
+                if refusal is not None:
+                    raise WriteError(refusal)
         finally:
             registry.close()
 
@@ -493,17 +504,19 @@ def _tool_verify(args: dict) -> str:
     data["evidence"] = list(evidence)
     data["snapshots"] = snapshots
 
-    # H1 honesty step: the proof_query of a structural target is NEVER
-    # replayed by this tool — the verify must say so explicitly, on the event
-    # itself (evidence carries the qualifier) and in the tool output. Replay
-    # is scoped to the cppgraph integration (SPEC.md, honest two-step).
+    # Structural targets: the proof is replayed at verification time when the
+    # provider can evaluate it (DESIGN-replay-recheck-same-as.md §2.3) — a
+    # definitive mismatch/not_found already refused above, nothing written
+    # (FORMAT.md §6 atomicity). Provider unavailable (near-unreachable: the
+    # fingerprint collection just before already needs the graph) or a stored
+    # tool the provider does not implement → the honest two-step: the verify
+    # proceeds and the event itself says the proof was not replayed.
     proof_not_replayed = (
         "proof not replayed: this verification did not execute the recorded proof_query"
-        " (replay is scoped to the cppgraph integration)"
+        " (provider unavailable, or the recorded tool is not replayable)"
     )
-    structural_target = claim.record.claim_class == "structural"
     if structural_target:
-        data["evidence"].append(proof_not_replayed)
+        data["evidence"].append(replay_evidence or proof_not_replayed)
 
     rel, warnings = write_and_check(base_dir, data, shared=shared)
     lines = [
@@ -515,11 +528,54 @@ def _tool_verify(args: dict) -> str:
         f"snapshots {len(snapshots)}",
     ]
     if structural_target:
-        lines.append(
-            "proof not replayed (structural target — the recorded proof_query was not executed)"
-        )
+        if replay_evidence is not None:
+            lines.append(f"proof replayed: {replay_evidence}")
+        else:
+            lines.append(
+                "proof not replayed (structural target — the recorded proof_query was not"
+                " executed; provider unavailable or tool unsupported)"
+            )
     lines.extend(f"warning {diag.render()}" for diag in warnings)
     return "\n".join(lines)
+
+
+def _replay_proof(
+    registry: providers.CppgraphRegistry, proof_query: dict | None
+) -> tuple[str | None, Diag | None]:
+    """Replay a structural claim's proof_query (DESIGN-replay-recheck-same-as.md §2.3a).
+
+    Returns (evidence_line, refusal_diag): `match` → the replay evidence line,
+    no diag; definitive `mismatch`/`not_found` → the E-MCP-REPLAY refusal with
+    the expected-vs-got diff; `unavailable`/`unsupported` → (None, None) — the
+    honest two-step, never a refusal.
+    """
+    query = proof_query or {}
+    tool = query.get("tool") or ""
+    result = registry.replay(tool, query.get("args") or {}, query.get("expect") or {})
+    if result.outcome == "match":
+        return (
+            f"replay {tool} {registry.graph_commit}: match ({len(result.result)} symbols)",
+            None,
+        )
+    if result.outcome in ("mismatch", "not_found"):
+        expected = query.get("expect", {}).get("value")
+        if result.result is None:
+            got = "symbol not found in the graph store"
+        else:
+            got = sorted(result.result)
+            # the diff is bounded: name at most 8 symbols, always the total count
+            if len(got) > REPLAY_DIFF_CAP:
+                got = got[:REPLAY_DIFF_CAP] + ["..."]
+            got = f"{len(result.result)} symbol(s): {got!r}"
+        return None, Diag(
+            "error",
+            E_MCP_REPLAY,
+            f"verify refused: the recorded proof did not replay ({result.outcome} replaying"
+            f" {tool!r} over the graph store) — expected {expected!r}, got {got}; nothing is"
+            " written (FORMAT.md §6). The correction paths are a new claim version (the code"
+            " moved) or a refute (the claim was wrong)",
+        )
+    return None, None
 
 
 def _tool_targeted(kind: str, args: dict) -> str:
@@ -881,7 +937,13 @@ TOOLS = [
         "description": (
             "Record a .verify event targeting a claim version (id or lineage → displayed version;"
             " FORMAT.md §5.2). Re-fingerprints the claim's immutable anchor set at verify time and"
-            " refuses drift (E-MCP-DRIFT: write a new claim version instead)."
+            " refuses drift (E-MCP-DRIFT: write a new claim version instead). On a structural"
+            " target the recorded proof_query is replayed against the discovered cppgraph graph"
+            " store before anything is written: a definitive mismatch/not_found refuses the"
+            " verify with E-MCP-REPLAY (nothing written — write a new claim version or refute);"
+            " a replayed proof is recorded as a replay evidence line. When the provider is"
+            " unavailable or the recorded tool is not replayable, the verify proceeds with an"
+            " explicit 'proof not replayed' evidence line (the honest two-step)."
         ),
         "inputSchema": _schema(
             {

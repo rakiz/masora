@@ -101,7 +101,7 @@ References between events are always **ULIDs**, never file paths.
 | `summary` | string | single line, no control characters, ≤ 120 characters |
 | `questions` | list, optional | claims only: 1–5 non-empty single-line strings — the READER QUESTIONS this claim answers (concept names, behaviours, decisions — specific, never generic like "How does this work?"); exact-duplicate strings rejected within a list; no semantics in the fold, the anchors or lineage identity — the index FTS matches a claim through its questions and surfaces the matched question |
 | `keywords` | list, optional | claims only: 1–10 non-empty single-line strings — the ALTERNATE VOCABULARY a reader might query with (synonyms, domain terms, event/test/component names); exact-duplicate strings rejected within a list; no semantics in the fold, the anchors or lineage identity — the index FTS matches a claim through its keywords and surfaces the matched keyword |
-| `evidence` | list | pointers proving a statement (graph query, file range, test name, URL); mandatory and non-empty on `.verify` (for a structural target it includes the recorded proof query plus the tool's explicit `proof not replayed` qualifier — the tool does not execute the proof, see §5.2); optional on `.doubt`/`.undoubt`/`.refute`/`.unrefute`; forbidden on `.claim`; v1 accepts free strings, a structured locator form (`{kind, ref, digest?, range?}`) is reserved for later — the writer normalizes, never the agent's raw prose alone |
+| `evidence` | list | pointers proving a statement (graph query, file range, test name, URL); mandatory and non-empty on `.verify` (for a structural target it includes the replay line on match, or the `proof not replayed` qualifier when the provider is unavailable or the tool is unsupported — see §5.2); optional on `.doubt`/`.undoubt`/`.refute`/`.unrefute`; forbidden on `.claim`; v1 accepts free strings, a structured locator form (`{kind, ref, digest?, range?}`) is reserved for later — the writer normalizes, never the agent's raw prose alone |
 | `anchors` | list | `{provider, identity, fingerprint, snapshot?}`; `snapshot` is provider-typed (code: `{edges, neighbours}`) |
 | `snapshots` | mapping | `.verify` only — this event's own suspect snapshot keyed by anchor identity, same per-anchor value shape as the claim's anchor snapshots |
 
@@ -281,7 +281,7 @@ verified_at:
                               #   merge-base(commit, ref) at
     "master": "<40hex>"      #   write time; never an agent argument, omit when unknown
 evidence:                      # mandatory, non-empty; for a structural target, includes the recorded proof replay
-  - "cppgraph .calls 01J… replay: 3 edges, expected 3"
+  - "replay cppgraph.what_it_calls <graph_commit>: match (3 symbols)"
   - "tests: mongo/resume_token_test.cpp::shard_key_change"
 snapshots:                     # this event's own suspect snapshot, per anchor
   "scip-clang cxx . . mongo/ResumeTokenData#makeResumeToken().":
@@ -294,13 +294,21 @@ The claim's fingerprint set is **not** repeated: a verify attests to exactly
 the immutable set recorded on the targeted claim version. The snapshot covers
 exactly the claim's anchor identities, same per-anchor shape.
 
-**Structural targets — the honest two-step (proof not replayed)**: the tool
-does not execute the recorded `proof_query` when a verification is recorded
-(replay is scoped to the cppgraph integration). A verify on a `class:
-structural` target therefore carries an explicit `proof not replayed` line in
-its `evidence` — the event itself states that the recorded proof was not
-replayed, instead of implying a machine check that did not happen. The replay
-promise of SPEC.md is amended accordingly: mark now, replay later.
+**Structural targets — replay at verification time, the honest two-step as
+fallback**: when the cppgraph provider is available, the tool EXECUTES the
+recorded `proof_query` against the discovered graph store before writing: a
+definitive mismatch/not_found refuses the verify with E-MCP-REPLAY and nothing
+is written (FORMAT.md §6 — recording `verified` on a proof that just failed
+would be a lie on the event itself, and append-only cannot take it back); on
+`match` the `evidence` records the replay line (`replay <tool> <graph_commit>:
+match (N symbols)`) instead of the two-step qualifier. When the provider is
+unavailable, or the recorded tool is not one the provider replays, the verify
+proceeds and carries an explicit `proof not replayed` line in its `evidence` —
+the event itself states that the recorded proof was not replayed, instead of
+implying a machine check that did not happen. A failed replay invalidates the
+VERIFICATION, never silently the claim (MASORA_DESIGN.md §5.2): the correction
+paths are a new claim version (the code moved) or a refute (the claim was
+wrong).
 
 ### 5.3 `.doubt` / `.undoubt`
 
@@ -342,7 +350,7 @@ recorded_at:
                               #   merge-base(commit, ref); omit when unknown
 reason: "Contradicted by replay: the callee list changed in abc123."
 evidence:
-  - "cppgraph .calls replay: 0 of 3 edges"
+  - "replay cppgraph.who_calls <graph_commit>: mismatch (0 of 3 symbols)"
 ```
 
 `.unrefute` is identical with `kind: unrefute` and `targets:` = the **refute**

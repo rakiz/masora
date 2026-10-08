@@ -152,9 +152,10 @@ mechanism; the cppgraph injection and the agent hooks are the other two.
   published or deleted.
 - `W-*` codes are warnings: never blocking, exit 2. They mark tolerated
   shapes — dangling targets across PRs (`W-DANGLING`), clock skew
-  (`W-SKEW`), a version missing its founder (`W-FOUNDER`), proof replay not
-  wired in standalone check (`W-REPLAY`), deleting a still-active lineage
-  (`W-GC-ACTIVE`).
+  (`W-SKEW`), a version missing its founder (`W-FOUNDER`), a recorded proof
+  the check replay pass could not evaluate (`W-REPLAY`) or one that no
+  longer replays, warning-only (`W-REPLAY-MISMATCH`), deleting a
+  still-active lineage (`W-GC-ACTIVE`).
 - `E-CANON-*` are the YAML canonicalization rules (FORMAT.md §4);
   `E-REWRITE`, `E-FOUNDER`, `E-GC-UNAVAILABLE`, `E-TOMBSTONE-SHRINK`,
   `E-GIT`, `E-NO-ORIGIN`, `E-MERGE-BASE` only appear in `sync`; the

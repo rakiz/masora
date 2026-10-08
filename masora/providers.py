@@ -125,12 +125,16 @@ class CppgraphRegistry:
 
         Reads the graph store DIRECTLY — uncapped, test callers included — so
         the replayed result covers the same edge universe the fingerprints
-        hash. `not_found` when the queried symbol is absent from the store
-        (a definitive failure at verify time); `unsupported` for a registered
-        prefix whose query this provider does not implement; `unavailable`
-        when no graph store is open. Comparison per FORMAT.md §4 `expect.op`.
+        hash. Gated on `available`, not on the raw handle, so replay inherits
+        the behind-HEAD refusal exactly like fingerprints (§5.2 freshness
+        discipline): a found-but-stale store reports `unavailable`, never a
+        stale answer. `not_found` when the queried symbol is absent from the
+        store (a definitive failure at verify time); `unsupported` for a
+        registered prefix whose query this provider does not implement;
+        `unavailable` when no graph store is open. Comparison per FORMAT.md
+        §4 `expect.op`.
         """
-        if self._handle is None:
+        if not self.available:
             return ReplayResult("unavailable")
         if tool not in REPLAY_TOOLS:
             return ReplayResult("unsupported")

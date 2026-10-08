@@ -42,6 +42,21 @@ ALLOWED_TARGET_KINDS = {
 }
 
 
+@dataclass(frozen=True)
+class StructuralClaim:
+    """A parsed `class: structural` claim version's replayable proof.
+
+    Pure parse output (no provider work): the check-side replay pass
+    (`masora/replay.py`) reads these to re-execute each audited claim's
+    stored `proof_query` against a discovered graph store.
+    """
+
+    id: str
+    lineage: str
+    path: str
+    proof_query: dict
+
+
 @dataclass
 class CheckResult:
     diags: list[Diag]
@@ -56,6 +71,7 @@ class CheckResult:
     tombstoned_lineages: frozenset[str] = frozenset()
     tombstoned_events: frozenset[str] = frozenset()
     structural_count: int = 0
+    structural_claims: list[StructuralClaim] = field(default_factory=list)
 
     @property
     def errors(self) -> list[Diag]:
@@ -134,6 +150,11 @@ def check_base(base_dir: Path) -> CheckResult:
                 f"proof replay not wired in standalone check: {structural_count} structural claim(s) not replayed, outcome unknown",
             )
         )
+    structural_claims = [
+        StructuralClaim(r.id, r.lineage, r.path, r.proof_query)
+        for r in valid
+        if r.kind == "claim" and r.claim_class == "structural" and r.proof_query is not None
+    ]
 
     envelopes: list[dict] = []
     if not any(d.code == E_CYCLE for d in diags):
@@ -159,7 +180,7 @@ def check_base(base_dir: Path) -> CheckResult:
                     )
             fold = fold_lineage(lineage, lineage_events, activity, eligible)
             envelopes.append(_envelope(fold, versions))
-    diags.sort(key=lambda d: (d.severity != "error", d.code, d.path or "", d.message))
+    diags.sort(key=diag_sort_key)
     return CheckResult(
         diags=diags,
         envelopes=envelopes,
@@ -169,7 +190,14 @@ def check_base(base_dir: Path) -> CheckResult:
         tombstoned_lineages=frozenset(tombstoned),
         tombstoned_events=frozenset(event_tombstoned),
         structural_count=structural_count,
+        structural_claims=structural_claims,
     )
+
+
+def diag_sort_key(d: Diag) -> tuple:
+    """The check diagnostic ordering; shared with the replay pass so its
+    appended warnings sort into the same sequence."""
+    return (d.severity != "error", d.code, d.path or "", d.message)
 
 
 def discover_event_files(base_dir: Path) -> list[Path]:

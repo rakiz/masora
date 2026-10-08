@@ -9,7 +9,13 @@ from pathlib import Path
 
 from .checker import check_base
 from .compact import run as run_compact
-from .diagnostics import E_IDX_QUERY, E_NOT_A_BASE, W_IDX_STALE, Diag
+from .diagnostics import (
+    E_IDX_QUERY,
+    E_NOT_A_BASE,
+    E_REPLAY_NO_PROVIDER,
+    W_IDX_STALE,
+    Diag,
+)
 from .doctor import run as run_doctor
 from .explain import ExplainError, explain_lineage
 from .facts import run as run_facts
@@ -28,6 +34,13 @@ from .index import (
 from .init import run as run_init
 from .mcp import PROTOCOL_VERSION
 from .mcp import serve as run_mcp
+from .providers import cppgraph_registry, discover_graph_db
+from .replay import (
+    replay_diags,
+    replay_state_by_lineage,
+    replay_structural_claims,
+    sort_into,
+)
 from .reset import run as run_reset
 from .setup import run as run_setup
 from .skill import run as run_skill
@@ -110,7 +123,11 @@ def main(argv: list[str] | None = None) -> int:
     check = sub.add_parser(
         "check",
         help="validate a base (whole-tree self-consistency per FORMAT.md §7)",
-        description="Exit codes: 0 clean, 1 errors, 2 warnings only. Standalone mode: schema, uniqueness, tombstones and fold validity; no anchor provider, no append-only diff (that is `sync`).",
+        description="Exit codes: 0 clean, 1 errors, 2 warnings only. Standalone mode: schema, uniqueness, tombstones and fold validity; no anchor provider, no append-only diff (that is `sync`)."
+        " When a cppgraph graph store is discovered for the checkout (default: the current directory, or --repo), a separate replay pass runs after validation with zero errors and re-executes each structural claim's newest active version's recorded proof_query:"
+        " a proof that no longer replays warns W-REPLAY-MISMATCH (warning only — no status changes, the events stay exactly as authored); a proof that could not evaluate warns W-REPLAY; a matching proof is silent."
+        " --no-replay skips the pass; --replay forces it on (an error when no graph store is discoverable)."
+        " Existing honest 'proof not replayed' verifies are evaluated retroactively by the pass — no backfill, the authored statuses never move.",
     )
     check.add_argument(
         "base_dir",
@@ -119,6 +136,27 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="path to the Masora base directory (omitted: resolved from the checkout's"
         " masora configuration — mappings on the normalized origin remote, then default_base)",
+    )
+    check.add_argument(
+        "--repo",
+        type=Path,
+        default=None,
+        help="path to the code repo checkout whose cppgraph graph store replays the"
+        " structural proofs (default: current directory); without a discovered graph"
+        " store the replay pass is skipped and W-REPLAY reports the gap",
+    )
+    check.add_argument(
+        "--replay",
+        action="store_true",
+        help="force the replay pass on (requires --repo; an error when no graph store is"
+        " discoverable for the checkout); the pass also runs by default when a graph"
+        " is discovered without any flag",
+    )
+    check.add_argument(
+        "--no-replay",
+        action="store_true",
+        help="skip the replay pass even when a graph store is discovered"
+        " (mutually exclusive with --replay)",
     )
     sync = sub.add_parser(
         "sync",
@@ -585,7 +623,15 @@ def main(argv: list[str] | None = None) -> int:
         args.base_dir = base_dir
 
     if args.command == "check":
-        return _run_check(args.base_dir)
+        if args.replay and args.no_replay:
+            check.error("--replay and --no-replay are mutually exclusive")
+        if args.replay and args.repo is None:
+            # Design §2.3(b): --repo is required with --replay — the forced-on
+            # pass never guesses which checkout's graph store must answer.
+            check.error("--replay requires --repo <checkout>")
+        return _run_check(
+            args.base_dir, repo=args.repo, replay=args.replay, no_replay=args.no_replay
+        )
     if args.command == "sync":
         if args.drop and args.push:
             sync.error("--drop and --push are mutually exclusive")
@@ -643,22 +689,76 @@ def main(argv: list[str] | None = None) -> int:
     return 2
 
 
-def _run_check(base_dir: Path) -> int:
+def _run_check(
+    base_dir: Path,
+    repo: Path | None = None,
+    replay: bool = False,
+    no_replay: bool = False,
+) -> int:
     if not base_dir.is_dir():
         print(f"masora check: base directory does not exist: {base_dir}", file=sys.stderr)
         return 1
     result = check_base(base_dir)
+    repo_dir = repo if repo is not None else Path.cwd()
+    db = None if no_replay else discover_graph_db(repo_dir)
+    replay_line: str | None = None
+    if replay and db is None:
+        # --replay forces the pass on: a checkout with no discoverable graph
+        # store cannot honour it (the default-on mode just skips silently and
+        # W-REPLAY reports the gap).
+        print(f"masora check {base_dir}")
+        print(
+            "  "
+            + Diag(
+                "error",
+                E_REPLAY_NO_PROVIDER,
+                f"--replay forced but no cppgraph graph store is discoverable for"
+                f" {repo_dir} (no <repo>/.cppgraph/*.graph.db) — re-index the checkout"
+                " with cppgraph, or run without --replay",
+            ).render()
+        )
+        print("FAILED: 1 error(s)")
+        return 1
+    if db is not None and not result.errors:
+        # The SEPARATE replay pass (DESIGN-replay-recheck-same-as.md §2.3(b)):
+        # it runs only after check_base completed with zero errors (replay only
+        # meaningfully audits a valid tree) — check_base itself stayed
+        # provider-free and deterministic, and sync never reaches here.
+        registry = cppgraph_registry(repo_dir)
+        try:
+            outcomes = replay_structural_claims(registry, result)
+        finally:
+            registry.close()
+        sort_into(result, replay_diags(outcomes))
+        states = replay_state_by_lineage(outcomes)
+        for envelope in result.envelopes:
+            if envelope["lineage"] in states:
+                envelope["proof_replay"] = states[envelope["lineage"]]
+        counts = Counter(o.outcome for o in outcomes)
+        replay_line = (
+            f"replay pass: {len(outcomes)} structural proof(s) evaluated against"
+            f" {registry.db} at commit {(registry.graph_commit or 'unknown')[:12]}"
+            f" (match: {counts.get('match', 0)}, mismatch: {counts.get('mismatch', 0)},"
+            f" not_found: {counts.get('not_found', 0)},"
+            f" unevaluated: {counts.get('unavailable', 0) + counts.get('unsupported', 0)})"
+        )
     print(f"masora check {base_dir}")
     print(f"scanned {result.file_count} event file(s), {result.lineage_count} lineage(s)")
-    print(
-        "standalone mode: no anchor provider wired — fingerprint resolution is unknown; proof queries are validated, not replayed"
-    )
+    if replay_line is not None:
+        print(replay_line)
+    elif no_replay:
+        print("replay pass disabled (--no-replay): proof queries are validated, not replayed")
+    else:
+        print(
+            "standalone mode: no anchor provider wired — fingerprint resolution is unknown;"
+            " proof queries are validated, not replayed"
+        )
     for diag in result.diags:
         print(f"  {diag.render()}")
     if not result.envelopes:
         print("no claim lineages found")
     for envelope in result.envelopes:
-        _print_envelope(envelope)
+        _print_envelope(envelope, replay_ran=replay_line is not None)
     code = result.exit_code()
     if code == 0:
         print("clean: no errors, no warnings")
@@ -669,7 +769,7 @@ def _run_check(base_dir: Path) -> int:
     return code
 
 
-def _print_envelope(envelope: dict) -> None:
+def _print_envelope(envelope: dict, replay_ran: bool = False) -> None:
     print(f"claim {envelope['lineage']}")
     print(f"  displayed version: {envelope['displayed'] or 'none'}")
     print(
@@ -689,7 +789,8 @@ def _print_envelope(envelope: dict) -> None:
     print(f"  sources: {', '.join(envelope['sources']) or 'none'}")
     print(f"  doubted: {'yes' if envelope['doubted'] else 'no'}")
     if envelope["proof_replay"]:
-        print(f"  proof replay: {envelope['proof_replay']} (provider not wired)")
+        suffix = "" if replay_ran else " (provider not wired)"
+        print(f"  proof replay: {envelope['proof_replay']}{suffix}")
 
 
 def _run_index(base_dir: Path, repo: Path, cppgraph: Path | None, no_cppgraph: bool) -> int:

@@ -123,14 +123,36 @@ FTS (`index`, searched by `search`).
    across PRs); a `targets` ULID greater than the event's `id` is
    `W-SKEW` (§7.5–§7.7).
 6. Cycle rejection over resolvable `targets` (`E-CYCLE`, §7.5).
-7. `W-REPLAY` when structural claims exist and no provider is wired.
+7. `W-REPLAY` when structural claims exist and no provider is wired — at
+   `check_base` level this is the pass-level warning; the CLI's separate
+   replay pass (below) replaces it with per-claim outcomes when it runs.
 8. Activity fixed point, then per-lineage fold; a v2+ version without a
    founder is warned (`W-FOUNDER`) and excluded from resolution (§7.8).
 9. Result: sorted diagnostics + one status envelope per lineage; exit 0
    clean, 1 errors, 2 warnings only.
 
 Standalone `check` does no anchor resolution and no append-only diff — both
-need git/provider context and belong to `sync`.
+need git/provider context and belong to `sync`. Its proof replay is likewise
+a separate pass, never part of `check_base`: the CLI runs a replay pass
+AFTER validation with zero errors (`masora/replay.py`, design
+DESIGN-replay-recheck-same-as.md §2.3(b)) when a cppgraph graph store is
+discovered for the checkout (`--repo`, default the current directory —
+owner decision §6.7: default ON, `--no-replay` opts out, `--replay` forces
+on and errors when no store is discoverable, `E-REPLAY-NO-PROVIDER`). The
+pass re-executes ONE proof per lineage — each structural lineage's newest
+active version's recorded `proof_query` (older active versions and refuted
+ones are not replayed: history carries no live verification) — against the
+store and reports WARNING-ONLY outcomes —
+`W-REPLAY-MISMATCH` when the recorded proof definitively no longer replays
+(no status changes, no persisted suspect: check is stateless, statuses stay
+exactly as authored), the re-scoped `W-REPLAY` when a claim could not be
+evaluated (no provider, unreadable/behind-HEAD store, unsupported tool),
+silence on a match (`proof_replay` in the summary: `"match"`, `"mismatch"`
+or `"unknown"`). Existing
+honest "proof not replayed" verifies are evaluated retroactively by the
+pass — no backfill of the events themselves (design §5, m10). `sync` never
+replays: its `check_base` gate stays provider-free and fast, and the
+rebuild-determinism guarantee (SPEC.md:46) is untouched.
 
 ## Sync (`masora/sync.py`, §7.8–§7.10, MASORA_DESIGN.md §8)
 

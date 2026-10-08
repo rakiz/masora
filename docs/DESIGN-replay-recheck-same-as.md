@@ -207,10 +207,12 @@ WARNING-ONLY (review N2):**
   discovered, replay defaults ON (review Q settled — mirrors how fingerprints
   are already served when present); the pass runs AFTER `check_base` completes
   with zero errors (replay only meaningfully audits a valid tree), iterates
-  the parsed structural claims, and reports per-claim outcomes:
+  the parsed structural claims — ONE proof per lineage, the newest ACTIVE
+  structural version (older active versions and refuted ones are NOT replayed:
+  history carries no live verification) — and reports per-claim outcomes:
   - `match` → `proof_replay: "match"` in the check summary; no diagnostic.
   - `mismatch` → **new warning `W-REPLAY-MISMATCH`** naming the lineage, the
-    tool and the diff. **Warning ONLY** — there is NO suspect persistence in
+    tool and the diff, and `proof_replay: "mismatch"` in the summary. **Warning ONLY** — there is NO suspect persistence in
     v1: `check` is stateless and, with option A (storing outcomes in the
     index) rejected, no durable state can carry a replay outcome. Statuses
     stay exactly as authored; the warning tells the READER that the recorded

@@ -122,17 +122,21 @@ costs once and runs at every use; deferring it grows the waste. Design:
 `docs/DESIGN-replay-recheck-same-as.md` (3 review rounds, owner-settled
 open questions recorded in its §6).
 
-- [ ] Wave 1 — replay provider + MCP `verify` integration (structural
+- [x] Wave 1 — replay provider + MCP `verify` integration (structural
   proof replayed at verify; definitive mismatch refuses with
   `E-MCP-REPLAY`; unavailable/unsupported keeps the honest two-step).
-- [ ] Wave 2 — check-side replay pass (`--repo`/`--replay`/`--no-replay`,
+  → DONE 2026-10-08 (commit 0dfccfa).
+- [x] Wave 2 — check-side replay pass (`--repo`/`--replay`/`--no-replay`,
   after `check_base`, warning-only mismatch `W-REPLAY-MISMATCH`; sync
   never replays; `W-REPLAY` re-scoped to genuine unavailability).
-- [ ] Wave 3 — `history` MCP tool + CLI wrapper (exhaustive lineage chain).
-- [ ] Wave 4 — `recheck` MCP tool (guided re-verification; refuse on drift
-  `E-MCP-DRIFT`; never auto-doubt).
-- [ ] Wave 5 — `same-as` dedup event (prerequisites: cppgraph release
-  reading facts v4, index schema bump; aliased lineages hidden from search
+  → DONE 2026-10-08 (commit f5a76a3).
+- [x] Wave 3 — `history` MCP tool + CLI wrapper (exhaustive lineage chain).
+  → DONE 2026-10-08 (commit 6747cab).
+- [x] Wave 4 — `recheck` MCP tool (guided re-verification; refuse on drift
+  `E-MCP-DRIFT`; never auto-doubt). → DONE 2026-10-09 (commit 1180413).
+- [ ] Wave 5 — `same-as` dedup event (prerequisite MET 2026-10-09: the
+  cppgraph facts-v4 reader is released and verified against the contract;
+  index schema bump rides the wave; aliased lineages hidden from search
   with an omitted count, reachable on explicit demand).
 
 ### Phase 7: recall hygiene (owner-seeded 2026-10-06)

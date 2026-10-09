@@ -109,7 +109,19 @@ same-as (TODO.md: deferred-until-×10 block + §12 item 6, owner un-deferred
   `_tool_recheck` over a stub registry (server-level impossible by
   construction, like verify's). Suite green (979 passed), ruff check +
   format green (except the DESIGN doc block above).
-  Next: Wave 5 (`same-as`), gated on the cppgraph facts-v4 reader.
+- [ ] Wave 5 — `same-as` dedup event: ACTIVE — prerequisite LIFTED 2026-10-09:
+  the cppgraph facts-v4 reader is shipped (their 5f67c8e, verified against
+  the contract: v4 pointer facts parse, v3+alias_of fail-closed rejection,
+  resolution≠none / content-bearing pointers rejected). Implement per
+  DESIGN §4 + §6 (same-as event with `canonical` field; fold `alias_of`
+  nullable ULID + oracle extension; index `lineages.alias_of` column +
+  SCHEMA_VERSION bump; facts v4 emitted only when an active alias exists;
+  gc refuses an actively-canonical lineage unless batched (E-GC-CANONICAL),
+  dangling canonical = alias inactive + suspect, tombstoned = hard error on
+  ACTIVE same-as only; compact skips aliased lineages at plan level +
+  alias_of in observable_state; search hides aliased lineages with an
+  omitted count, explain/history/recheck reach them on demand; aliased
+  lineages hidden from search, reachable on explicit demand — owner §6.5).
 
 Previous wave: Phase 7 (recall hygiene) — COMMITTED as 77e3df5 and
 released in 0.8.1 (verified against `git log` 2026-10-08; the earlier

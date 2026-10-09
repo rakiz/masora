@@ -85,6 +85,54 @@
   docs/ARCHITECTURE.md, README.md, docs/AGENT_INSTRUCTIONS.md,
   masora/skills/masora/SKILL.md, docs/TROUBLESHOOTING.md.)
 
+- **Wave 3: the `history` tool** (DESIGN-replay-recheck-same-as.md §3.1 —
+  the EXHAUSTIVE event chain of ONE lineage, read-only): every event of the
+  lineage renders in order — the refuted versions and lifted doubts that
+  `explain`'s folded view hides stay visible — each with its own activity
+  treatment (active, superseded, refuted, tombstoned) and the folded status
+  footer; id resolution per the explain precedent (lineage, any event ULID,
+  unique prefix; unknown or ambiguous → `E-HISTORY-UNKNOWN`); with no graph
+  provider available the footer renders "not evaluated" instead of a
+  counterfactual status. A thin CLI wrapper `masora history <base-dir> <id>`
+  mirrors the tool (one implementation, no parallel reader). No new code
+  surface beyond `E-HISTORY-UNKNOWN` (TROUBLESHOOTING row in the same
+  change). (+15 tests.) (`masora/history.py`, `masora/mcp.py`,
+  `masora/cli.py`, `masora/diagnostics.py`, docs/AGENT_INSTRUCTIONS.md,
+  masora/skills/masora/SKILL.md, docs/ARCHITECTURE.md, README.md,
+  docs/TROUBLESHOOTING.md, tests/.)
+
+- **Wave 2: the check-side replay pass** — `masora check` gains `--repo`
+  / `--replay` / `--no-replay`: after a zero-error validation, a replay pass
+  re-executes each structural claim's newest active version's recorded
+  `proof_query` over the discovered graph store; a proof that no longer
+  replays warns `W-REPLAY-MISMATCH` (warning only — no status changes, the
+  events stay exactly as authored), a proof that could not evaluate warns
+  `W-REPLAY` (re-scoped to GENUINE unavailability: no graph store, the
+  recorded tool is not one the provider replays), a matching proof is
+  silent, and existing honest "proof not replayed" verifies are evaluated
+  retroactively (no backfill, the authored statuses never move). The   core
+  `check_base` stays provider-free: `sync`, `gc` and `compact` never replay.
+  New diagnostics `E-REPLAY-NO-PROVIDER` (forced `--replay` with no
+  discoverable store) and `W-REPLAY-MISMATCH` (TROUBLESHOOTING rows in the
+  same change). (+14 tests.) (`masora/replay.py`, `masora/checker.py`,
+  `masora/cli.py`, `masora/providers.py`, `masora/diagnostics.py`,
+  docs/ARCHITECTURE.md, README.md, docs/TROUBLESHOOTING.md,
+  docs/DESIGN-replay-recheck-same-as.md, tests/.)
+
+- **Wave 1: structural-proof replay at verify** — the `verify` MCP tool
+  replays a structural claim's recorded `proof_query` against the discovered
+  cppgraph graph store before writing (a replay adapter over the read-only
+  `who_calls`/`what_it_calls` tools; success is set-equality of the
+  normalized result against `expect`): a definitive mismatch or not_found
+  refuses the verify with `E-MCP-REPLAY` (nothing is written); a replayed
+  proof is recorded as a replay evidence line; when no graph store is
+  available, or the recorded tool is not one the provider replays, the
+  honest "proof not replayed" two-step holds unchanged (FORMAT.md §5.2).
+  New diagnostic `E-MCP-REPLAY` (TROUBLESHOOTING row in the same change).
+  (+10 tests.) (`masora/mcp.py`, `masora/providers.py`,
+  `masora/diagnostics.py`, FORMAT.md, SPEC.md, MASORA_DESIGN.md,
+  docs/TROUBLESHOOTING.md, tests/.)
+
 ## 0.8.1 — 2026-10-06
 
 ### Added

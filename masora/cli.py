@@ -129,7 +129,7 @@ def _base_gate(base_dir: Path | None, repo_hint: Path) -> Path | None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="masora",
-        description="Masora: git-backed knowledge base of anchored claims. Phase 1 provides `check`, `sync`, `setup` and `gc`.",
+        description="Masora: git-backed knowledge base of claims anchored to code. `masora mcp` serves the agent tools; subcommands cover validation (`check`), publication (`sync`, `union`), recall (`index`, `search`, `explain`, `history`), re-verification (`recheck`) and setup/maintenance (`setup`, `init`, `gc`, `compact`, `reset`, `facts`, `status`, `skill`, `hook`, `ci`, `doctor`).",
     )
     parser.add_argument("--version", action="version", version=f"masora {installed_version()}")
     sub = parser.add_subparsers(dest="command", required=True)

@@ -331,3 +331,62 @@ def test_changelog_versions_sort_newest_first() -> None:
             failures.append(f"line {number}: {header} sorts AFTER an older section above it")
         previous = version
     assert not failures, "CHANGELOG is not newest-first: " + "; ".join(failures)
+
+
+# --- Coherence guards: claims pinned against the code -------------------
+
+TOOL_BULLET_RE = re.compile(r"^- `([a-z_]+)` —", re.MULTILINE)
+
+
+def _tool_bullets(text: str) -> list[str]:
+    """The tool names bullet-listed under the doc's `## Tools` section."""
+    section = text.split("## Tools", 1)[1].split("\n## ", 1)[0]
+    return TOOL_BULLET_RE.findall(section)
+
+
+def test_doc_tool_lists_match_the_mcp_registry() -> None:
+    from masora.mcp import TOOLS
+
+    registered = {tool["name"] for tool in TOOLS}
+    for text, where in (
+        (AGENT_INSTRUCTIONS.read_text(encoding="utf-8"), "docs/AGENT_INSTRUCTIONS.md"),
+        (skill_text(), "the packaged skill"),
+    ):
+        bullets = _tool_bullets(text)
+        assert set(bullets) == registered, (
+            f"{where}: tool list diverges from masora/mcp.py TOOLS — "
+            f"docs-only: {sorted(set(bullets) - registered)}, "
+            f"code-only: {sorted(registered - set(bullets))}"
+        )
+        assert len(bullets) == len(registered), (
+            f"{where}: tool list count {len(bullets)} != {len(registered)} (duplicated bullet?)"
+        )
+
+
+def test_doc_pinned_version_numbers_match_code() -> None:
+    from masora import facts, schema
+
+    spec = (ROOT / "SPEC.md").read_text(encoding="utf-8")
+    assert f"`format_version` (currently {schema.SUPPORTED_FORMAT_VERSION})" in spec
+    format_doc = (ROOT / "FORMAT.md").read_text(encoding="utf-8")
+    assert f"currently `{schema.SUPPORTED_FORMAT_VERSION}`" in format_doc
+    cppgraph_doc = (ROOT / "docs" / "CPPGRAPH_INTEGRATION.md").read_text(encoding="utf-8")
+    assert f'"contract_version": {facts.CONTRACT_VERSION},' in cppgraph_doc
+    assert f"strict integer `{facts.CONTRACT_VERSION_V4}`" in cppgraph_doc
+
+
+def test_spec_console_scripts_match_pyproject() -> None:
+    import tomllib
+
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    scripts = set(pyproject["project"]["scripts"])
+    spec = (ROOT / "SPEC.md").read_text(encoding="utf-8")
+    line = next(l for l in spec.splitlines() if "console script" in l)
+    # The console-script clause only, up to the clause-ending semicolon
+    # (`masora mcp` is a subcommand, not a script — its space keeps it out;
+    # the `mcp` Python SDK lives in a different clause of the same line).
+    clause = line.split("console script", 1)[1].split(";")[0]
+    claimed = set(re.findall(r"`([a-z][a-z-]*)`", clause))
+    assert claimed == scripts, (
+        f"SPEC.md console-script claim {sorted(claimed)} != pyproject [project.scripts] {sorted(scripts)}"
+    )

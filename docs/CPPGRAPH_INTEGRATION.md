@@ -2,8 +2,9 @@
 
 Handoff document for implementing Masora fact injection inside **cppgraph**.
 Written from the Masora side; everything cppgraph codes against is pinned
-here. Status: the contract is final and implemented — `masora facts` ships
-with Masora; the cppgraph side (registering the call, §8) is pending.
+here. Status: the contract is final and implemented on both sides — `masora
+facts` ships with Masora, and the cppgraph facts reader (registering the
+call, §8) is implemented and verified against this contract.
 
 ## 1. Context
 
@@ -15,12 +16,13 @@ never touches the code repo. Every claim version also carries the git context
 it was established against: the index stamps each version with its relation
 to the asking checkout's HEAD, and the facts contract exposes those stamps so
 cppgraph can render the context — **Masora evaluates, cppgraph renders**.
-The integration contract (SPEC.md line 19,
+The integration contract (SPEC.md line 20,
 quoted verbatim):
 
-> Anchor providers must be pluggable with kinds `code`, `file` and `url`;
-> cppgraph integration must be optional (without it, nothing changes for
-> cppgraph): Masora exposes an index cppgraph can read to inject facts.
+> Anchor providers must be pluggable; v1 anchors are `code` only (FORMAT.md:133 —
+> `provider` is `code` only in v1; the `file`/`url` kinds stay reserved for
+> later); cppgraph integration must be optional (without it, nothing changes
+> for cppgraph): Masora exposes an index cppgraph can read to inject facts.
 
 So: cppgraph MAY attach Masora facts to its responses when a Masora
 installation covers the checkout it is looking at. Without Masora installed,
@@ -221,16 +223,6 @@ was removed, every v3 field is required in v4, and a v4 document violates
 the shape iff a v3 document would plus the v4 additions. The producer emits
 v4 ONLY when the base contains an active alias (§3.0); the reader rule is
 UNCHANGED: unknown major = reject the whole document, render nothing.
-
-## Beta release note — contract version 2 only, no dual-version window
-
-Masora and cppgraph ship on the same release train under the same owner
-(MASORA_DESIGN.md §12.16(p)): cppgraph learns contract version 2 with the
-release that flips Masora to it, so there is no window in which one side
-emits v1 while the other expects v2 — Masora produces ONLY the §3 shape, and
-a consumer that knows nothing but version 1 renders nothing (the zero-change
-guarantee of §7 covers it silently). No negotiation, no version preference
-list: `contract_version` 2 or nothing.
 
 ## 4. Discovery: cppgraph passes `--repo`, nothing else
 
@@ -529,10 +521,10 @@ verify it (a behavior or a test shape). An unchecked item is missing work.
 | 2 | Detection: the masora binary on PATH (`shutil.which`); absent = instant silent skip, no spawn attempted | Remove masora from PATH in a test; assert byte-identical output and no subprocess spawned |
 | 3 | The flag: `CPPGRAPH_MASORA` — unset/`0`/`false` = OFF (the default until validated), `1`/`true` = ON; checked before any spawn | Parametrized flag tests (unset/`0`/`false`/`1`/`true`); a spawn-count assert on the OFF cases |
 | 4 | The spawn: `masora facts --repo <root> --symbol <S>`; a 2 s wall-clock timeout; the child's stdin DETACHED (MCP stdio-transport protection); the process TREE killed on timeout; an stdout cap (overflow = unparsable); any failure = no injection, never an error | A timeout test with a hanging child (assert the tree is gone after); a >cap-output test (unparsable, skipped); every failure mode asserts "no injection, no error" |
-| 5 | The parser: `contract_version` 2 as a strict integer (bool rejected); fail-closed per-fact shape validation (a wrong type rejects the WHOLE document); the v2 context fields (`established_relation`/`established_commit`/`off_version`/`context_ordering`) REQUIRED — a fact missing one is a shape violation; enum values per §3 with unknown values inert; `summary` ≤ 120 + printable | Table-driven parser tests: a bool `contract_version`, one wrong-typed field in an otherwise-good document (whole-document rejection), a fact missing `established_relation` (rejected), an unknown `established_relation`/`effort`/`source` (inert), a 121-char summary |
+| 5 | The parser: `contract_version` a recognized major version (3 or 4) as a strict integer (bool rejected); fail-closed per-fact shape validation (a wrong type rejects the WHOLE document); the v2 context fields (`established_relation`/`established_commit`/`off_version`/`context_ordering`) REQUIRED — a fact missing one is a shape violation; enum values per §3 with unknown values inert; `summary` ≤ 120 + printable | Table-driven parser tests: a bool `contract_version`, one wrong-typed field in an otherwise-good document (whole-document rejection), a fact missing `established_relation` (rejected), an unknown `established_relation`/`effort`/`source` (inert), a 121-char summary |
 | 6 | Rendering: ≤ 2 facts, ≤ 60 tokens (CJK-aware estimate); the visible truncation line; at least one fact renders; statuses as labels (resolution, `verified(<source>)` bare, flags); the interpretive token ONLY for `verified(llm)` at `effort: low`; never under `verified(human)`/`verified(graph)`/`unverified`; the `NOT:` envelope for resolution `none`; the CONTEXT label iff `off_version` or `established_relation` ≠ `in_line` (incl. `unknown`/null) or `context_ordering: degraded` — rendered from the stamps only, never computed, never as validity; the stale-index note only alongside facts; duplicate lineage ids deduped; no caching across responses | The §6 trust-matrix tests (every row); the context-rule tests (fires per trigger: an `off_version` fact, an `ahead`/`out_of_line`/`unknown`/null relation, a `degraded` ordering; silent for `in_line`+`exact`+false); a >budget-facts test (truncation visible); a CJK-summary token estimate; a repeat-query test (no cached second render) |
 | 7 | `repo_root`: the store's recorded project root; a recorded-but-missing root SKIPS injection (never facts for the wrong checkout); legacy no-root graphs fall back to the cwd | A test with a store whose recorded root is deleted (skip asserted); a legacy store without the root (cwd fallback asserted) |
-| 8 | **PENDING ON THE CPPGRAPH SIDE (implement next — not yet evidenced there):** (a) INPUT HYGIENE — unknown parameters REJECTED, never silently ignored (the typo'd-param class silently returns unfiltered results); an absent path/filter target = an EXPLICIT error, never a silent whole-repo broadening; strict-argument tests proving both; (b) the CONFIGURABLE FACT COUNT — `CPPGRAPH_MASORA_MAX_FACTS` (default 2, higher allowed; the ≤ 60-token guidance stands; a cap reported visibly per the existing rule) | (a) a test per tool passing an unknown parameter (error, not unfiltered output) and an unmatchable filter (explicit error); (b) a test rendering with `CPPGRAPH_MASORA_MAX_FACTS=3` (three facts within the token budget; the cap visible when more match) |
+| 8 | **INPUT HYGIENE + the configurable fact count (implemented on the cppgraph side, evidenced by its own strict-argument/flag tests):** (a) INPUT HYGIENE — unknown parameters REJECTED, never silently ignored (the typo'd-param class silently returns unfiltered results); an absent path/filter target = an EXPLICIT error, never a silent whole-repo broadening; strict-argument tests proving both; (b) the CONFIGURABLE FACT COUNT — `CPPGRAPH_MASORA_MAX_FACTS` (default 2, higher allowed; the ≤ 60-token guidance stands; a cap reported visibly per the existing rule) | (a) a test per tool passing an unknown parameter (error, not unfiltered output) and an unmatchable filter (explicit error); (b) a test rendering with `CPPGRAPH_MASORA_MAX_FACTS=3` (three facts within the token budget; the cap visible when more match) |
 | 9 | The read-only invariants: never parse Masora's SQLite, never write anywhere Masora owns, never locate bases (only `--repo`) | A code-review item + a test asserting no file writes under `~/.local/share/masora` / `~/.config/masora` during an injection |
 | 10 | Multi-symbol spawn: `find`/`outline` inject with ONE batched `masora facts` spawn carrying all result symbols (`--symbol` repeated); OR-matching per §2; `anchors_matched` per lineage; the ≤ 2-fact / ≤ 60-token budget is per RESPONSE and the truncation line stays visible | A test per covered tool asserting a single subprocess for a multi-symbol response (spawn-count assert) and that facts from different lineages of the batched symbols all render; a test that two symbols anchoring the SAME lineage render one fact once; a >budget-facts test showing the visible truncation |
 | 11 | The presence hint: when Masora is present and ZERO facts rendered for the response, exactly one capability line renders (§6 wording), at most once per response, never as knowledge or advice | A test asserting the hint renders once on a zero-fact response (masora present, flag on); a test per absent-mode (no binary, flag off, base unresolvable) asserting NO hint renders |

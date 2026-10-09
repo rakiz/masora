@@ -478,16 +478,15 @@ The index turns the fold into the **computed status tuple** (`resolution`,
 `verification`, flags) that standalone `check` can only report as `unknown`,
 and adds FTS5 search. Section references are to MASORA_DESIGN.md.
 
-- **Location** — one index per base × code repo (TODO: rebuild triggers):
+- **Location** — one index per base × code repo:
   `<masora_home>/indexes/<base-slug>-<base-path-hash12>/<repo-slug>-<repo-path-hash12>.db`,
   where each hash is sha256 of the ABSOLUTE resolved path (base path and repo
   path alike — two same-named bases in different homes never share an index);
   slugs are the canonical `masora/config.py:slug()` shared with `setup`
   (`masora/config.py:indexes_root()`, `MASORA_HOME` relocates it like
-  everything else). The base-path hash changed the directory names: indexes
-  built before that change remain on disk as orphans, are never read again
-  (a missing index is "no index": `E-IDX-NOINDEX` / an auto rebuild) and can
-  be deleted at will.
+  everything else). Index paths include the base-path hash; any database
+  outside this layout is an orphan — never read (a missing index is "no
+  index": `E-IDX-NOINDEX` / an auto rebuild) and deletable at will.
 - **Full rebuild only** (§8: disposable, git is the single durable store): the
   build writes a fresh DB (WAL mode) under a UNIQUE temp name next to the
   target (pid + uuid — no cross-build unlink races) and `os.replace`s it
@@ -826,7 +825,7 @@ hang; `MASORA_HOME` relocates config, bases and indexes as everywhere else.
 
 `masora facts --repo <path> [--symbol <scip-string>]` is the Masora side of
 the cppgraph injection contract (docs/CPPGRAPH_INTEGRATION.md, contract
-version 2): strictly read-only (no index build, no git network access), it
+version 3, v4 when the base holds an active alias): strictly read-only (no index build, no git network access), it
 resolves the base via `write.auto_base()` (mappings on the normalized
 `origin` remote, then `default_base` — the same chain the MCP write tools
 use, minus the explicit parameter the contract forbids), reads the existing
@@ -1062,13 +1061,3 @@ a conflicted `deleted.toml` (CI itself stays read-only). CI belongs to the
 base repo's `.github/workflows/`, never to an agent home — so there is no
 automatic install: `masora ci print` writes the packaged template to stdout
 (the `masora skill print` idiom), and `setup`/`init` final hints name it.
-
-## Not built yet
-
-All listed in TODO.md — statements below are facts, not plans in code:
-
-- The `recheck`/`history` MCP tools; the cppgraph side of the injection
-  (its wire contract is implemented: `masora facts`, pinned in
-  [docs/CPPGRAPH_INTEGRATION.md](CPPGRAPH_INTEGRATION.md)). (The
-  MCP write path itself is built: `masora/mcp.py` + `masora/write.py` — the
-  code anchor snapshots are recorded at note/verify time.)

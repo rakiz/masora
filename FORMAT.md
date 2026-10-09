@@ -132,9 +132,8 @@ unstamped files beside new stamped ones): a reader consuming only
 the absence of `lines` (`format_version` stays 1, so there is no version to
 branch on), must not require the field, and must treat its absence as
 exactly the unknown value. The map is CONTEXT (rendering and cross-line
-labelling only — nothing reads it for the resolution, and the earlier
-"feeds the off-version guard's evidence" claim is retracted: nothing reads
-the stamp at all; MASORA_DESIGN.md §12.16(l)); the resolution
+labelling only — nothing reads the stamp at all, not even for the
+resolution; MASORA_DESIGN.md §12.16(q)); the resolution
 ranking is defined in MASORA_DESIGN.md §6.2 and never reads it;
 absent `lines` changes nothing in the resolution; a corpus with NO provable
 git relation recalls exactly as the pre-qualification behavior, except for

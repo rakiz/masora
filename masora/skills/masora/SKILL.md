@@ -37,6 +37,8 @@ The `masora` MCP server (`masora mcp`) exposes eleven tools:
 - `undoubt` — lift a recorded doubt.
 - `refute` — record that a claim or event is provably wrong, with a reason
   (reversible).
+- `unrefute` — reverse a recorded refutation (the claim version becomes a
+  candidate again).
 - `search` — full-text search over the base's summaries and statements: by
   default it returns the DISPLAYED version of each matching lineage; with
   `any_version` it searches every ACTIVE version (each hit carries the hit

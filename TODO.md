@@ -6,7 +6,7 @@ AI coding agents re-derive the same project knowledge every session, forget corr
 
 ## Open questions
 
-Settled 2026-09-25 with the design owner — decisions recorded in MASORA_DESIGN.md §12 and reflected in SPEC.md: items 1–5 and 7. Items 6 (`same-as`) and 8 (co-change mining) remain postponed. Non-blocking refinements from the design review are listed at the end of MASORA_DESIGN.md §12.
+Settled 2026-09-25 with the design owner — decisions recorded in MASORA_DESIGN.md §12 and reflected in SPEC.md: items 1–5 and 7. Item 6 (`same-as`) shipped in Phase 8; item 8 (co-change mining) remains postponed. Non-blocking refinements from the design review are listed at the end of MASORA_DESIGN.md §12.
 
 ### Phase 2.5: sync selection (ordered 2026-10-02)
 
@@ -556,8 +556,6 @@ is wanted, without cppgraph.
   the UserPromptSubmit hook in the eval's fix-recall round (both claude-native,
   opencode = the snippet degradation; thresholds/caps/budgets as §10.1
   constants; verified end to end in real sessions).
-
-- [ ] Symbol-addressed search fallback: exercise the base via CLI/MCP `search` by symbol on machines without cppgraph (the anchors table exists; the FTS covers summary + statement only).
 
 - [x] Code branches and source versions: qualify statuses by the code state
   they were established against — ONE shared base, usable across versions

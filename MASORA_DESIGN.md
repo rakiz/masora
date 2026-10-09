@@ -1,6 +1,6 @@
 # Masora — design brief (bootstrap document)
 
-Status: **contract frozen (FORMAT.md); Phase 1 core implemented — check, sync, setup, gc, index/search, MCP server, facts, unified provenance (remaining tasks in TODO.md).** This document
+Status: **contract frozen (FORMAT.md); Phases 1-8 shipped — the surface is in the README quick start, remaining items in TODO.md.** This document
 captures every decision made so far, the reasoning behind it, the open questions,
 and the prior art to study before writing the schema. It is meant to bootstrap an
 agent that will build Masora. Where something is marked *open*, do not decide it

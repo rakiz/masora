@@ -1,7 +1,7 @@
 # DESIGN — Closing the verification loop: structural replay, `recheck`/`history`, `same-as`
 
-Status: PROPOSED (2026-10-08; revised after two independent design reviews,
-same day). Owner decision: the "deferred until ×10 base scale" block of
+Status: IMPLEMENTED (Phase 8, waves 1-5 shipped 2026-10-08/09). Owner
+decision: the "deferred until ×10 base scale" block of
 TODO.md Phase 6 is un-deferred. This doc covers the three un-deferred work
 items as one coherent theme — **the verification loop closes**: proofs are
 actually executed (replay), re-verification is a first-class guided flow

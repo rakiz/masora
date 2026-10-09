@@ -18,6 +18,16 @@ a Masora base). Read in this order; on disagreement the earlier file wins:
    **CHANGELOG.md** (entries added when work is done, never before);
    process in `.opencode/skill/dev-workflow/SKILL.md`.
 
+## Scope of responsibility (owner ruling 2026-10-08)
+
+- You may touch **only this repository (Masora)**. The other repos of the
+  tooling set — **redwood, cppgraph, dev-workflow-kit** — are NOT yours:
+  never edit them, not even a "one-line" fix.
+- If a change outside Masora is needed (e.g. a cppgraph reader release for a
+  new facts contract version), write the requirement as a contract/spec
+  document here (e.g. `docs/CPPGRAPH_INTEGRATION.md`) and hand the owning
+  agent a brief that references it. The owner routes the work.
+
 ## Invariants
 
 - The `.md` event files of a Masora base are append-only: never modify or

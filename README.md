@@ -26,8 +26,8 @@ leaves the code untouched.
 ## Event lifecycle
 
 1. **Write** event `.md` files locally in the base, following FORMAT.md §5
-   (`claim`, `verify`, `doubt`, `undoubt`, `refute`, `unrefute`) — append-only,
-   never edited after creation.
+   (`claim`, `verify`, `doubt`, `undoubt`, `refute`, `unrefute`, `same-as`) —
+   append-only, never edited after creation.
 2. **`masora check <base-dir>`** — validates the whole tree against
    FORMAT.md §7: per-kind schemas, YAML canonicalization, cross-file
    references, cycles, tombstones, and the fold that computes each claim's

@@ -198,10 +198,12 @@ def test_search_symbol_keeps_only_effective_versions(base, repo, home):
         base, V2_REL, make_claim(ULID_V2A, lineage=ULID_L1, reason="Updated", summary="Second look")
     )
     result = build_index(base, repo)
-    hits, total = search_symbol_capped(result.db_path, IDENT_MAIN)
+    hits, total, _hidden = search_symbol_capped(result.db_path, IDENT_MAIN)
     assert total == 1
     assert [h.version for h in hits] == [ULID_V2A]
-    all_hits, all_total = search_symbol_capped(result.db_path, IDENT_MAIN, any_version=True)
+    all_hits, all_total, _hidden2 = search_symbol_capped(
+        result.db_path, IDENT_MAIN, any_version=True
+    )
     assert all_total == 2
     assert {h.version for h in all_hits} == {ULID_L1, ULID_V2A}
 
@@ -433,7 +435,7 @@ def test_search_caps_results_and_reports_the_omitted_count(base, repo, home, cap
         write_event(base, f"2026-09/x/{ulid}.claim.md", make_claim(ulid, summary=f"cap filler {i}"))
     result = build_index(base, repo)
 
-    hits, total = search_index_capped(result.db_path, "cap filler")
+    hits, total, _hidden = search_index_capped(result.db_path, "cap filler")
     assert len(hits) == SEARCH_CAP and total == SEARCH_CAP + 3
     main(["index", str(base), "--repo", str(repo)])
     code = main(["search", str(base), "cap filler", "--repo", str(repo)])

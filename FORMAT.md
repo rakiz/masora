@@ -45,8 +45,8 @@ doc gets amended.
   `masora compact --rehome`.
 - File name: `<ULID>.<kind>.md` (suffix style), and the filename ULID **must
   equal** the frontmatter `id`. Kinds: `claim`, `verify`, `doubt`, `undoubt`,
-  `refute`, `unrefute`. Suffix style sorts chronologically by ULID in directory
-  listings.
+  `refute`, `unrefute`, `same-as`. Suffix style sorts chronologically by ULID in
+  directory listings.
 - Files are **append-only**: never modify or delete an existing event file
   (whole-lineage deletion via `masora gc --lineage` is the one exception).
 
@@ -91,17 +91,18 @@ References between events are always **ULIDs**, never file paths.
 | `format_version` | integer | mandatory on every event file; tools reject unsupported MAJOR versions |
 | `id` | ULID | = filename ULID |
 | `lineage` | ULID | stable across all versions and events of a lineage |
-| `kind` | enum | `claim` \| `verify` \| `doubt` \| `undoubt` \| `refute` \| `unrefute` |
-| `source` | enum | `human` \| `llm` \| `graph`; unified on **every** event kind (claims, `.verify`, `.doubt`, `.undoubt`, `.refute`, `.unrefute`) — the writer's nature, declarative, no credential system |
+| `kind` | enum | `claim` \| `verify` \| `doubt` \| `undoubt` \| `refute` \| `unrefute` \| `same-as` |
+| `source` | enum | `human` \| `llm` \| `graph`; unified on **every** event kind (claims, `.verify`, `.doubt`, `.undoubt`, `.refute`, `.unrefute`, `.same-as`) — the writer's nature, declarative, no credential system |
 | `name` | string, optional | free string self-signed by the writer: the git `user.name` when `source: human`, the exact model id when `source: llm` — never an agent or orchestrator alias (the verifying session may sign its own, distinct from the claim writer's), empty/absent for `graph` today (a later deriving tool may sign e.g. `cppgraph@0.4`) |
 | `effort` | enum, optional | `low` \| `medium` \| `high`; ONLY meaningful when `source: llm` — the declared strength of the writing analysis, calibrating doubt-escalation |
 | `cost_tokens` | integer, optional | integer ≥ 0; economics only — read against `name` |
 | `targets` | ULID | event kinds only: the ULID this event is about |
-| `reason` | string | mandatory for `.refute`/`.unrefute`/`.undoubt` and for v2+ claims; on `.doubt` it is mandatory too |
+| `canonical` | ULID | `.same-as` only — the CANONICAL lineage's FOUNDER ULID. The format's one CROSS-lineage reference by design (unlike `contradicts`, pinned to same-lineage claim versions); it resolves in another lineage and gets its own validation and liveness rules (§7, §7.10) |
+| `reason` | string | mandatory for `.refute`/`.unrefute`/`.undoubt`/`.same-as` and for v2+ claims; on `.doubt` it is mandatory too |
 | `summary` | string | single line, no control characters, ≤ 120 characters |
 | `questions` | list, optional | claims only: 1–5 non-empty single-line strings — the READER QUESTIONS this claim answers (concept names, behaviours, decisions — specific, never generic like "How does this work?"); exact-duplicate strings rejected within a list; no semantics in the fold, the anchors or lineage identity — the index FTS matches a claim through its questions and surfaces the matched question |
 | `keywords` | list, optional | claims only: 1–10 non-empty single-line strings — the ALTERNATE VOCABULARY a reader might query with (synonyms, domain terms, event/test/component names); exact-duplicate strings rejected within a list; no semantics in the fold, the anchors or lineage identity — the index FTS matches a claim through its keywords and surfaces the matched keyword |
-| `evidence` | list | pointers proving a statement (graph query, file range, test name, URL); mandatory and non-empty on `.verify` (for a structural target it includes the replay line on match, or the `proof not replayed` qualifier when the provider is unavailable or the tool is unsupported — see §5.2); optional on `.doubt`/`.undoubt`/`.refute`/`.unrefute`; forbidden on `.claim`; v1 accepts free strings, a structured locator form (`{kind, ref, digest?, range?}`) is reserved for later — the writer normalizes, never the agent's raw prose alone |
+| `evidence` | list | pointers proving a statement (graph query, file range, test name, URL); mandatory and non-empty on `.verify` (for a structural target it includes the replay line on match, or the `proof not replayed` qualifier when the provider is unavailable or the tool is unsupported — see §5.2); optional on `.doubt`/`.undoubt`/`.refute`/`.unrefute`/`.same-as`; forbidden on `.claim`; v1 accepts free strings, a structured locator form (`{kind, ref, digest?, range?}`) is reserved for later — the writer normalizes, never the agent's raw prose alone |
 | `anchors` | list | `{provider, identity, fingerprint, snapshot?}`; `snapshot` is provider-typed (code: `{edges, neighbours}`) |
 | `snapshots` | mapping | `.verify` only — this event's own suspect snapshot keyed by anchor identity, same per-anchor value shape as the claim's anchor snapshots |
 
@@ -178,6 +179,7 @@ accepted files use block style throughout.
 | `undoubt` | `targets` (the doubt's ULID), `source`, `reason`, `recorded_at` | `name`, `effort` (iff `source: llm`), `evidence` | `actor`, `model`, `verified_at`, `snapshots`, `anchors`, `summary`, `statement`, `class`, `contradicts`, `cost_tokens` |
 | `refute` | `targets` (any event ULID), `source`, `reason`, `recorded_at` | `name`, `effort` (iff `source: llm`), `evidence` | `actor`, `model`, `verified_at`, `snapshots`, `anchors`, `summary`, `statement`, `class`, `contradicts`, `cost_tokens` |
 | `unrefute` | `targets` (the refute's ULID), `source`, `reason`, `recorded_at` | `name`, `effort` (iff `source: llm`), `evidence` | `actor`, `model`, `verified_at`, `snapshots`, `anchors`, `summary`, `statement`, `class`, `contradicts`, `cost_tokens` |
+| `same-as` | `targets` (THIS lineage's founder claim ULID), `canonical` (another lineage's founder ULID), `source`, `reason`, `recorded_at` | `name`, `effort` (iff `source: llm`), `evidence`, `cost_tokens` | `actor`, `model`, `verified_at`, `snapshots`, `anchors`, `summary`, `statement`, `class`, `unanchored`, `unanchored_reason`, `contradicts`, `proof_query`, `questions`, `keywords` |
 
 Provenance is **declarative only**: there is no credential system, fields are
 writer-asserted, and git history + PR review remain the trust path. `effort`
@@ -186,7 +188,7 @@ independent: `effort` is the declared strength of an LLM's writing analysis,
 `cost_tokens` is how much establishing the knowledge cost, read against `name`.
 
 Every event carries exactly one timestamp: `recorded_at` on `claim`, `doubt`,
-`undoubt`, `refute` and `unrefute`; `verified_at` on `verify`. Omitted fields are
+`undoubt`, `refute`, `unrefute` and `same-as`; `verified_at` on `verify`. Omitted fields are
 equivalent to `null` where null is allowed; a forbidden field present (even as
 `null`) is rejected.
 
@@ -357,6 +359,39 @@ evidence:
 event's ULID. Refuting an event makes the index ignore that event when folding
 (a refuted verify no longer verifies; a refuted refute restores the target).
 
+### 5.5 `.same-as`
+
+```yaml
+format_version: 1
+id: "01JD…"
+lineage: "01JB…"               # the DUPLICATE lineage (this event lives there)
+kind: same-as
+targets: "01JB…"               # THIS lineage's founder (the same-lineage rule, §7.6)
+canonical: "01J8…"             # quoted ULID of the CANONICAL lineage's founder —
+                               #   the one cross-lineage reference in the format
+source: human                  # unified provenance, like every event
+name: "the author"             # optional
+recorded_at:
+  commit: "<40hex>"
+  graph_commit: "<40hex>"
+reason: "Duplicate of 01J8…: same anchors, same statement; keep 01J8…"
+evidence:                      # optional, like .doubt
+  - "anchor overlap: 2 shared identities; statements differ only in wording"
+cost_tokens: 12000             # optional, economics only (shared rule)
+```
+
+The event marks its OWN lineage as a duplicate of the canonical lineage:
+when it is ACTIVE and its `canonical` resolves (the canonical founder is
+present and not tombstoned — §7), the duplicate lineage's fold resolves
+with `resolution: none` and `alias_of` = the canonical lineage ULID
+(knowledge displays from the canonical lineage). `check` rules for
+`canonical`: resolving to a non-founder, into the SAME lineage, or to a
+TOMBSTONED ULID is a hard error (`E-SAME-AS`, fail-closed); a well-formed
+but merely absent canonical dangles with a WARNING and the alias stays
+INACTIVE (the lineage folds to its own resolution, flagged `suspect`).
+Refuting the `same-as` event (the ordinary refute-of-any-event rule)
+restores the duplicate's normal resolution — no separate reverse kind.
+
 ## 6. `note` atomicity
 
 The MCP `note` tool writes whole files and nothing else. If symbol resolution
@@ -384,6 +419,19 @@ version; the folding keeps the set of `source`s of all active verifies so
 envelopes can display them (`verified(<source>)` — human, llm, graph). Unrefute
 and refute-of-a-refute are equivalent; redundant ones are idempotent. `doubted`
 iff some active doubt targets an active verify of the displayed version.
+A `same-as` event participates in the activity fixed point as an ordinary
+refutable event (nothing special in the activity evaluation); when an ACTIVE
+`same-as` exists and its `canonical` resolves (see §5.5), the fold selects the
+NEWEST active `same-as` by ULID (deterministic and oracle-checkable — the same
+place `sel` picks the displayed version) and the lineage resolves with
+`resolution: none` and `alias_of` set to the canonical LINEAGE ULID: every
+version is excluded from selection entirely (never candidates, never restore
+candidates) and knowledge displays from the canonical lineage. When the newest
+active `same-as`'s canonical does NOT resolve (absent founder — §5.5), the
+alias stays inactive: the lineage folds to its own normal resolution and is
+flagged `suspect` (never a silently-null display). The resolution enum stays
+CLOSED (`current|stale|restored|none` + the unknown shadow); `alias_of` is a
+nullable ULID carried on the fold, never a new enum value.
 
 Replay outcomes never invalidate existing events: a verification is a historical
 fact about the claim's immutable fingerprint set (see §4).
@@ -438,7 +486,13 @@ refuses up front with `E-NOT-A-BASE` and nothing below runs.
    and re-runs whole-tree validation on the merged result before the merge
    completes.
 10. `masora gc` may delete one or more whole lineages per invocation; references
-    that keep a lineage alive are `targets`, `lineage` and `contradicts`.
+    that keep a lineage alive are `targets`, `lineage`, `contradicts` and
+    `canonical` — a lineage that is the `canonical` target of an ACTIVE
+    `same-as` event cannot be collected while an aliasing lineage SURVIVES
+    outside the invocation (`E-GC-CANONICAL`, fail-closed); when EVERY
+    aliasing lineage is part of the SAME gc invocation (batch cleanup of a
+    duplicate cluster) the collection proceeds. Tombstoning an ALIASED
+    lineage itself stays permitted (its same-as events point the other way).
     `sync`/`check` re-validate the **merged** result, so gc-vs-extension races
     (a PR extending a lineage another PR deleted) are rejected, not just the PR
     diff. A base-root tombstone file `deleted.toml` (append-only, maintained by

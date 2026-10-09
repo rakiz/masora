@@ -33,6 +33,9 @@ class Event:
     recorded_at: dict | None = None
     snapshots: dict | None = None
     contradicts: str | None = None
+    # `same-as` only: the canonical lineage's founder ULID (FORMAT.md §4) —
+    # the fold's alias input, validated base-wide by `check`.
+    canonical: str | None = None
 
 
 @dataclass
@@ -52,6 +55,18 @@ class LineageFold:
     doubted: bool = False
     verification_snapshots: dict | None = None
     off_version: bool = False
+    # The same-as alias (DESIGN-replay-recheck-same-as.md §4): `alias_of` is
+    # the canonical LINEAGE ULID when an active `same-as` activates (its
+    # canonical resolves to a live founder in another lineage) — every
+    # version is then excluded from selection, the resolution is `none` and
+    # knowledge displays from the canonical lineage; None on every normal
+    # lineage. `alias_dangling` marks the inactive-alias case: an ACTIVE
+    # same-as whose canonical does not resolve (absent founder) — the fold
+    # falls back to the lineage's own normal resolution and the caller flags
+    # the lineage `suspect` (the dedup cannot be honored; never silently
+    # dropped).
+    alias_of: str | None = None
+    alias_dangling: bool = False
 
 
 @dataclass(frozen=True)
@@ -183,6 +198,7 @@ def fold_lineage(
     *,
     outcomes: Mapping[str, str] | None = None,
     contexts: Mapping[str, VersionContext] | None = None,
+    canonical_founders: Mapping[str, str] | Iterable[str] | None = None,
 ) -> LineageFold:
     """Fold one lineage into its status data (MASORA_DESIGN.md §6.2 rules 3–8).
 
@@ -193,10 +209,46 @@ def fold_lineage(
     Omitting `outcomes` entirely is the no-provider posture (standalone
     check, compact): every version is unevaluable, the unknown shadow covers
     the lineage and the fallback displays the newest active version.
+
+    `canonical_founders` is the base-wide set of founder-claim ULIDs (the
+    lineages a `same-as` `canonical` may resolve to, injected because the
+    fold is per-lineage and cannot see the rest of the base). When the
+    lineage's NEWEST ACTIVE `same-as` event's canonical resolves there (and
+    is not the lineage itself), the alias activates: every version is
+    excluded from selection entirely, the resolution is `none` and the fold
+    carries `alias_of` = the canonical lineage ULID. A newest active
+    same-as whose canonical does NOT resolve leaves the alias inactive
+    (`alias_dangling`) — the lineage folds to its own normal resolution and
+    is flagged `suspect` upstream. Omitting the set (None) treats every
+    alias as dangling: a caller that cannot see the base never invents an
+    activation.
     """
     versions = sorted(set(eligible_versions), reverse=True)
     active_versions = [v for v in versions if activity.get(v, False)]
     refuted_versions = [v for v in versions if not activity.get(v, False)]
+    alias_of, alias_dangling = _alias_canonical(lineage, events, activity, canonical_founders)
+    if alias_of is not None:
+        # The aliased fold: one answer, nothing of its own — the pointer to
+        # the canonical lineage replaces display, verification and the
+        # counterfactual machinery (the versions are not candidates).
+        return LineageFold(
+            lineage=lineage,
+            eligible_versions=tuple(versions),
+            active_versions=tuple(active_versions),
+            refuted_versions=tuple(refuted_versions),
+            displayed=None,
+            restored=False,
+            resolution="none",
+            verification_status="unverified",
+            verification_id=None,
+            verification_source=None,
+            verification_time=None,
+            sources=(),
+            doubted=False,
+            verification_snapshots=None,
+            off_version=False,
+            alias_of=alias_of,
+        )
     supplied = outcomes or {}
     # A version without a supplied outcome is unevaluable: it can never
     # silently match, and it shadows when it would win sel.
@@ -267,7 +319,40 @@ def fold_lineage(
         doubted=bool(doubts),
         verification_snapshots=shown.snapshots if shown is not None else None,
         off_version=off_version,
+        alias_of=None,
+        alias_dangling=alias_dangling,
     )
+
+
+def _alias_canonical(
+    lineage: str,
+    events: list[Event],
+    activity: dict[str, bool],
+    canonical_founders: Mapping[str, str] | Iterable[str] | None,
+) -> tuple[str | None, bool]:
+    """The same-as alias step (DESIGN-replay-recheck-same-as.md §4): the
+    NEWEST ACTIVE `same-as` event wins (by ULID — deterministic and
+    oracle-checkable, the same place `sel` picks the displayed version);
+    its `canonical` activates the alias iff it is not the lineage itself
+    and resolves in the injected founder set. Returns (alias_of,
+    alias_dangling) — exactly one is meaningful: (canonical, False) when
+    active, (None, True) when an active same-as exists but does not
+    activate, (None, False) when there is no active same-as at all."""
+    chosen: Event | None = None
+    for e in events:
+        if (
+            e.kind == "same-as"
+            and activity.get(e.id, False)
+            and (chosen is None or e.id > chosen.id)
+        ):
+            chosen = e
+    if chosen is None or chosen.canonical is None:
+        return None, False
+    if canonical_founders is None:
+        return None, True
+    if chosen.canonical != lineage and chosen.canonical in canonical_founders:
+        return chosen.canonical, False
+    return None, True
 
 
 def apply_precedence(resolution: str | None, unknown: bool) -> str | None:

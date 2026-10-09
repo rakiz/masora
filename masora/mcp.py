@@ -43,6 +43,7 @@ from .index import (
     index_db_path,
     index_dir_for,
     index_stale_reason,
+    search_dedup_line,
     search_index_capped,
     search_omitted_line,
     search_result_lines,
@@ -744,15 +745,19 @@ def _tool_search(args: dict) -> str:
     db, repo = _read_index_context(args)
     try:
         if symbol is not None:
-            hits, total = search_symbol_capped(db, symbol, any_version=any_version)
+            hits, total, hidden_dupes = search_symbol_capped(db, symbol, any_version=any_version)
         else:
-            hits, total = search_index_capped(db, query or "", any_version=any_version)
+            hits, total, hidden_dupes = search_index_capped(
+                db, query or "", any_version=any_version
+            )
     except IndexingError as exc:
         raise WriteError(exc.diag) from exc
     lines = []
     stale_reason = index_stale_reason(db, base_dir, repo)
     if stale_reason is not None:
         lines.append(Diag("warning", W_IDX_STALE, f"{stale_reason} — rerun masora index").render())
+    if hidden_dupes:
+        lines.append(search_dedup_line(hidden_dupes))
     if not hits:
         return "\n".join([*lines, "no results"])
     lines.extend(search_result_lines(hits))
@@ -1395,7 +1400,9 @@ TOOLS = [
             " resolution-none lineages); the explicit any_version mode searches ALL ACTIVE"
             " versions — archaeology of off-train knowledge, each hit with its own context."
             " Refuted versions are never searched (the history tool owns refuted"
-            " archaeology)."
+            " archaeology). Lineages aliased by a same-as event (duplicates) are hidden from"
+            " the results — they surface only in the 'N more matched, deduplicated' note;"
+            " explain reaches them on demand."
         ),
         "inputSchema": _schema(
             {

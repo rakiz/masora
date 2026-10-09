@@ -109,19 +109,69 @@ same-as (TODO.md: deferred-until-×10 block + §12 item 6, owner un-deferred
   `_tool_recheck` over a stub registry (server-level impossible by
   construction, like verify's). Suite green (979 passed), ruff check +
   format green (except the DESIGN doc block above).
-- [ ] Wave 5 — `same-as` dedup event: ACTIVE — prerequisite LIFTED 2026-10-09:
-  the cppgraph facts-v4 reader is shipped (their 5f67c8e, verified against
-  the contract: v4 pointer facts parse, v3+alias_of fail-closed rejection,
-  resolution≠none / content-bearing pointers rejected). Implement per
-  DESIGN §4 + §6 (same-as event with `canonical` field; fold `alias_of`
-  nullable ULID + oracle extension; index `lineages.alias_of` column +
-  SCHEMA_VERSION bump; facts v4 emitted only when an active alias exists;
-  gc refuses an actively-canonical lineage unless batched (E-GC-CANONICAL),
-  dangling canonical = alias inactive + suspect, tombstoned = hard error on
-  ACTIVE same-as only; compact skips aliased lineages at plan level +
-  alias_of in observable_state; search hides aliased lineages with an
-  omitted count, explain/history/recheck reach them on demand; aliased
-  lineages hidden from search, reachable on explicit demand — owner §6.5).
+- [x] Wave 5 — `same-as` dedup event: DONE 2026-10-09. Prerequisite LIFTED
+  2026-10-09: the cppgraph facts-v4 reader is shipped (their 5f67c8e,
+  verified against the contract: v4 pointer facts parse, v3+alias_of
+  fail-closed rejection, resolution≠none / content-bearing pointers
+  rejected). Implemented per DESIGN §4 + §6 (same-as event with `canonical`
+  field; fold `alias_of` nullable ULID + oracle extension; index
+  `lineages.alias_of` column + SCHEMA_VERSION bump; facts v4 emitted only
+  when an active alias exists; gc refuses an actively-canonical lineage
+  unless batched (E-GC-CANONICAL), dangling canonical = alias inactive +
+  suspect, tombstoned = hard error on ACTIVE same-as only; compact skips
+  aliased lineages at plan level + alias_of in observable_state; aliased
+  lineages hidden from search with an omitted count, reachable on explicit
+  demand — owner §6.5). New diagnostics E-SAME-AS / E-SAME-AS-CHAIN /
+  E-GC-CANONICAL / W-SAME-AS-DUP + TROUBLESHOOTING rows; contract docs
+  amended (FORMAT §1/§4/§5.5/§6/§7.10, SPEC out-of-scope removal,
+  MASORA_DESIGN §12 item 6 + §6.2, CPPGRAPH_INTEGRATION v4,
+  ARCHITECTURE, README). Tests: tests/test_same_as.py (23) + oracle
+  extension + schema/facts/mcp/index additions. Review: 1 MAJOR
+  (pointer-fact summary must use the CANONICAL founder — fixed) + 2 MINOR
+  (pointer truncation preserves the suffix — fixed; wave label dropped
+  from CPPGRAPH_INTEGRATION — fixed). Owner settled the one deviation
+  2026-10-09: search hiding is mode-UNIFORM (any_version/`*` included),
+  beyond the design's default-only wording. Suite green (1033 passed),
+  ruff check + format green (except the DESIGN doc block).
+  - [x] 5a — schema/parser/diagnostics: `same-as` in KINDS + FILENAME_RE +
+    per-kind REQUIRED/OPTIONAL/FORBIDDEN (EventRecord.canonical);
+    E-SAME-AS / E-SAME-AS-CHAIN / E-GC-CANONICAL / W-SAME-AS-DUP in
+    diagnostics.py + TROUBLESHOOTING rows (same change); schema tests
+    (round-trip, forbidden/required fields, canonical ULID).
+  - [x] 5b — fold: `Event.canonical`, `LineageFold.alias_of` +
+    `alias_dangling`, `fold_lineage(canonical_founders=…)` newest-active-
+    wins alias step; `resolve_lineage` carries `alias_of` + dangling
+    suspects the lineage; oracle extension in test_fold_bruteforce
+    (same-as in the enumerated kinds + the two single-lineage properties
+    exhaustive + refute-restores + newest-wins/dangling unit);
+    cross-lineage fixture tests in tests/test_same_as.py (alias active /
+    dangling / tombstoned-canonical / refute-restores / chains / mutual /
+    founder-only target / dup warning).
+  - [x] 5c — index: `lineages.alias_of` column + SCHEMA_VERSION "7";
+    alias carried through `resolve_lineage` → `_write_db`.
+  - [x] 5d — consumers: search hides aliased lineages in every mode with
+    the `search_dedup_line` count (3-tuple capped searches; MCP + CLI
+    render it; MCP/CLI descriptions updated); facts CONTRACT_VERSION v4
+    emitted only when the index holds an active alias (per-fact nullable
+    `alias_of`, pointer fact = `SAME-AS: <canonical founder summary> —
+    duplicate of lineage <canonical>`, resolution none, no content
+    payload; v3 byte-identical otherwise); explain/history render the
+    SAME-AS pointer (dangling rendered honestly) and keep the full chain;
+    gc `E-GC-CANONICAL` refusal with the same-invocation batch exception
+    (aliased-lineage gc permitted); compact plan-level skip of aliased
+    lineages (tombstone AND --rehome; skipped named in output) +
+    `observable_state`/`_status_tuple` carry `alias_of` + `select_witness`
+    must-keeps same-as and refutes-of-same-as + divergence test.
+  - [x] 5e — contract docs: FORMAT.md (§1 kinds, §4 enum/canonical row/
+    fields-per-kind/source/reason/evidence/timestamp sentences, §5.5
+    template, §6 fold paragraph, §7.10 liveness + gc batch exception),
+    SPEC.md (same-as removed from Out of scope), MASORA_DESIGN.md (§12
+    item 6 un-postponed, §6.2 alias_of note, kinds lists, §7 note),
+    docs/CPPGRAPH_INTEGRATION.md (producer-now-ships-v4 coupling note),
+    docs/ARCHITECTURE.md (check pass 9, schema/search/facts/compact
+    sections), README (kind list). Suite green (1031 passed), ruff check +
+    format green (the DESIGN-doc markdown block stays the accepted
+    exception).
 
 Previous wave: Phase 7 (recall hygiene) — COMMITTED as 77e3df5 and
 released in 0.8.1 (verified against `git log` 2026-10-08; the earlier

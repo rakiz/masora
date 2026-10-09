@@ -75,7 +75,9 @@ def explain_lineage(base_dir: Path, lineage_id: str, repo: Path | None = None) -
         # M2: one provider evaluation per anchor across the outcome
         # composition, the resolution and the render's anchor lines.
         fingerprints, edge_snapshots = resolve.memoized(fingerprints, edge_snapshots)
-        return _explain(base_dir, lineage_id, records, repo, fingerprints, edge_snapshots)
+        return _explain(
+            base_dir, lineage_id, records, repo, fingerprints, edge_snapshots, pre.founder_lineages
+        )
     finally:
         if registry_repo is not None:
             registry_repo.close()
@@ -88,6 +90,7 @@ def _explain(
     repo: Path | None,
     fingerprints: dict,
     edge_snapshots: dict,
+    canonical_founders,
 ) -> str:
     by_id = {record.id: record for record in records}
     fold_events = [_fold_event(record) for record in records]
@@ -126,9 +129,16 @@ def _explain(
         fingerprints,
         edge_snapshots=edge_snapshots,
         contexts=contexts,
+        canonical_founders=canonical_founders,
     )
     fold = fold_lineage(
-        lineage_id, fold_events, activity, eligible, outcomes=outcomes, contexts=contexts
+        lineage_id,
+        fold_events,
+        activity,
+        eligible,
+        outcomes=outcomes,
+        contexts=contexts,
+        canonical_founders=canonical_founders,
     )
     relations = {version: ctx.relation for version, ctx in contexts.items()}
     return _render(
@@ -158,6 +168,7 @@ def _fold_event(record: EventRecord) -> Event:
         targets=record.targets,
         source=record.source,
         contradicts=record.contradicts,
+        canonical=record.canonical,
         verified_at=timestamp if record.kind == "verify" else None,
         recorded_at=timestamp if record.kind != "verify" else None,
     )
@@ -264,7 +275,13 @@ def _event_lines(
         "undoubt": "undoubted",
         "refute": "refuted",
         "unrefute": "un-refuted",
-    }[kind]
+    }.get(kind)
+    if kind == "same-as":
+        return [
+            f"    {record.id} same-as{_writer(record)} — duplicate of lineage"
+            f" {record.canonical or '?'}: {what}"
+            + ("" if activity.get(record.id, False) else " [inactive]")
+        ]
     line = f"    {record.id} {kind}{_writer(record)} — {verb}: {what}"
     if not activity.get(record.id, False):
         line += " [inactive]"
@@ -295,6 +312,31 @@ def _render(
     )
     lines = [f"lineage {fold.lineage}"]
     lines.append(f"  status: {status.resolution} {status.verification} flags: {flags or '-'}")
+    # The same-as pointer (DESIGN-replay-recheck-same-as.md §4): an aliased
+    # lineage renders the pointer AND its full chain (history stays readable
+    # — the events are not gone); a dangling canonical renders the inactive
+    # alias honestly, never a silently-normal duplicate.
+    if fold.alias_of is not None:
+        lines.append(
+            f"  same-as: duplicate of lineage {fold.alias_of} — knowledge displays from the"
+            " canonical lineage"
+        )
+    elif fold.alias_dangling:
+        chosen = next(
+            (
+                record
+                for record in sorted(
+                    (r for r in records if r.kind == "same-as"), key=lambda r: r.id
+                )
+                if activity.get(record.id, False)
+            ),
+            None,
+        )
+        canonical = chosen.canonical if chosen is not None else None
+        lines.append(
+            f"  same-as: canonical {canonical or '?'} does not resolve in this base — alias"
+            " INACTIVE, the duplicate renders normally and is flagged suspect"
+        )
     # off-version is its own labeled field, never folded into the flags list
     # (the flag is a context statement — the knowledge lives on another
     # version line — not a drift signal).

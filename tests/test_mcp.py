@@ -13,7 +13,16 @@ from itertools import pairwise
 from pathlib import Path
 
 import pytest
-from helpers import SHA, ULID_L1, make_claim, make_doubt, make_verify, write_event, write_graph_db
+from helpers import (
+    SHA,
+    ULID_L1,
+    make_claim,
+    make_doubt,
+    make_same_as,
+    make_verify,
+    write_event,
+    write_graph_db,
+)
 
 from masora.audit import STATEMENT_MAX
 from masora.checker import check_base
@@ -2720,3 +2729,42 @@ def test_recheck_cli_parity_with_the_mcp_tool(server, code_repo, base, monkeypat
     err = capsys.readouterr()
     assert code == 1
     assert "E-MCP-DRIFT" in err.out
+
+
+def test_search_hides_aliased_lineages_with_dedup_note(server, code_repo, base):
+    """The same-as dedup: the aliased lineage is hidden from search results
+    and surfaces only in the 'N more matched, deduplicated' note (owner
+    §6.5); explain still reaches it with the pointer."""
+    repo, _head = code_repo
+    server.ready()
+    note_text, _ = server.tool("note", note_args(repo, base))
+    dup_lineage = note_text.splitlines()[2].split()[1]
+    dup_founder = note_text.splitlines()[1].split()[1]
+    # A second lineage on the same symbol (the duplicate's canonical twin).
+    other = note_args(
+        repo, base, summary="Bring-up order twin", statement="Same fact, second writer."
+    )
+    other_text, _ = server.tool("note", other)
+    canonical = other_text.splitlines()[2].split()[1]
+    # The hand-written dedup event lives in the DUPLICATE lineage.
+    same_as_id = later_ulid(dup_founder)
+    write_event(
+        base,
+        f"2026-09/x/{same_as_id}.same-as.md",
+        make_same_as(same_as_id, dup_lineage, dup_founder, canonical),
+    )
+    index_db_path(base, repo).unlink(missing_ok=True)  # force the auto rebuild
+
+    text, is_error = server.tool(
+        "search", {"symbol": SYM_A, "repo_root": str(repo), "base": str(base)}
+    )
+    assert is_error is False
+    assert canonical in text
+    assert dup_lineage not in text
+    assert "deduplicated" in text
+
+    explained, is_error = server.tool(
+        "explain", {"lineage": dup_lineage, "repo_root": str(repo), "base": str(base)}
+    )
+    assert is_error is False
+    assert f"same-as: duplicate of lineage {canonical}" in explained

@@ -85,6 +85,9 @@ class LineageStatus:
     unknown: bool
     unanchored: bool
     off_version: bool = False
+    # The same-as alias (DESIGN-replay-recheck-same-as.md §4): the canonical
+    # LINEAGE ULID when the lineage is actively aliased, else None.
+    alias_of: str | None = None
 
     @property
     def verification(self) -> str:
@@ -102,6 +105,7 @@ def resolve_lineage(
     edge_snapshots: Mapping[str, EdgeSnapshotFn | None] | None = None,
     pending_ids: Collection[str] = (),
     contexts: Mapping[str, fold.VersionContext] | None = None,
+    canonical_founders: Collection[str] | None = None,
 ) -> LineageStatus:
     """Compute the status tuple of one lineage (MASORA_DESIGN.md §6.2).
 
@@ -111,6 +115,9 @@ def resolve_lineage(
     live here. `contexts` injects the per-version git relation B(v) at
     recall (`fold.VersionContext`); an omitted mapping leaves every context
     unprovable and the selection ranks by descending ULID alone.
+    `canonical_founders` is the base-wide founder-claim set the same-as
+    alias step resolves `canonical` against (fold.py); omitting it treats
+    every alias as dangling.
     """
     edge_snapshots = edge_snapshots or {}
     by_id = {v.id: v for v in versions}
@@ -119,7 +126,13 @@ def resolve_lineage(
     activity = fold.resolve_activity(list(events))
     outcomes = compose_outcomes([by_id[v] for v in eligible], fingerprints)
     status = fold.fold_lineage(
-        lineage, list(events), activity, eligible, outcomes=outcomes, contexts=contexts
+        lineage,
+        list(events),
+        activity,
+        eligible,
+        outcomes=outcomes,
+        contexts=contexts,
+        canonical_founders=canonical_founders,
     )
     displayed = by_id.get(status.displayed) if status.displayed else None
     resolution = status.resolution
@@ -137,12 +150,16 @@ def resolve_lineage(
         verification_source=status.verification_source,
         active=status.active_versions,
         refuted=status.refuted_versions,
-        suspect=_suspect(displayed, status, edge_snapshots) if displayed else False,
+        # A dangling same-as alias suspects the lineage (the dedup cannot be
+        # honored — the duplicate surfaces as plain knowledge otherwise).
+        suspect=status.alias_dangling
+        or (_suspect(displayed, status, edge_snapshots) if displayed else False),
         doubted=status.doubted,
         pending=any(e.id in pending_ids for e in events),
         unknown=unknown,
         unanchored=displayed.unanchored if displayed else False,
         off_version=status.off_version,
+        alias_of=status.alias_of,
     )
 
 

@@ -143,6 +143,24 @@ def make_doubt(uid: str, lineage: str, targets: str, kind: str = "doubt", **over
     return apply_overrides(data, overrides)
 
 
+def make_same_as(uid: str, lineage: str, targets: str, canonical: str, **overrides) -> dict:
+    """A `.same-as` dedup event (DESIGN-replay-recheck-same-as.md §4): lives
+    in the DUPLICATE lineage, targets its founder, points `canonical` at the
+    canonical lineage's founder."""
+    data = {
+        "format_version": 1,
+        "id": uid,
+        "lineage": lineage,
+        "kind": "same-as",
+        "targets": targets,
+        "canonical": canonical,
+        "source": "human",
+        "recorded_at": {"commit": SHA, "graph_commit": None},
+        "reason": f"Duplicate of {canonical}: same anchors, same statement.",
+    }
+    return apply_overrides(data, overrides)
+
+
 def apply_overrides(data: dict, overrides: dict) -> dict:
     for key, value in overrides.items():
         if value is OMIT:

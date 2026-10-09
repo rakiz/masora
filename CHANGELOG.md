@@ -10,6 +10,52 @@
 
 ### Added
 
+- **Wave 5: the `same-as` dedup event** (DESIGN-replay-recheck-same-as.md §4 —
+  duplicate lineages collapse without violating append-only): a new `.same-as`
+  event kind lives in the DUPLICATE lineage, targets that lineage's founder
+  (FORMAT §7.6 unchanged) and carries a `canonical` field — the first
+  cross-lineage reference in the format — pointing at the canonical lineage's
+  founder. Check-time validation (owner decision §6.4): `canonical` absent,
+  resolving to a non-founder, pointing into the same lineage, or resolving to
+  a TOMBSTONED lineage → hard error `E-SAME-AS` (fail-closed); well-formed
+  but merely absent (cross-PR) → dangling warning, alias stays INACTIVE and
+  the lineage flags `suspect` — never a silently-null display. The fold gains
+  `LineageFold.alias_of` (nullable canonical-lineage ULID): an actively
+  aliased lineage resolves `resolution: "none"`, `displayed: null`, every
+  version a non-candidate; several active same-as events → `W-SAME-AS-DUP`,
+  newest by ULID wins (selection in the fold, the activity fixed point
+  untouched). A lineage-level, activity-aware chain check AFTER the fold
+  rejects chains and mutual aliasing (`E-SAME-AS-CHAIN`, max one hop); a
+  refute of the same-as event repairs the tree (append-only all the way
+  down). Consumers: facts contract v4 — emitted ONLY when the base holds an
+  active alias (v3 byte-identical otherwise, so everyday readers never
+  upgrade), per-fact nullable `alias_of` field, pointer envelope
+  `SAME-AS: <canonical founder's summary> — duplicate of lineage <ULID>`
+  (truncation preserves the pointer suffix); the SQLite index gains a
+  `lineages.alias_of` column (SCHEMA_VERSION 6→7); search hides aliased
+  lineages with an omitted-count note (owner decision §6.5 — explain/history
+  remain the escape hatch, rendering the pointer with the full chain);
+  `masora gc` refuses to collect an actively-canonical lineage
+  (`E-GC-CANONICAL`) unless every aliasing lineage ships in the same
+  invocation, and stays permitted on aliased ones; `masora compact` skips
+  aliased lineages at the PLAN level (tombstone and `--rehome`), with
+  `alias_of` in `observable_state`/`_status_tuple` (fail-closed divergence)
+  and must-keep witnesses for same-as events and refutes targeting them.
+  The fold brute-force oracle extends with the same-as kind (alias property
+  + refute-restores exactly the pre-same-as fold). New diagnostics
+  `E-SAME-AS`, `E-SAME-AS-CHAIN`, `E-GC-CANONICAL`, `W-SAME-AS-DUP`
+  (TROUBLESHOOTING rows in the same change). Prerequisite met 2026-10-09:
+  the cppgraph facts-v4 reader is released and verified against the
+  contract. (+54 tests, 1033 total.)
+  (`masora/schema.py`, `masora/checker.py`, `masora/fold.py`,
+  `masora/resolve.py`, `masora/facts.py`, `masora/index.py`, `masora/gc.py`,
+  `masora/compact.py`, `masora/explain.py`, `masora/history.py`,
+  `masora/search`-side index wiring, `masora/mcp.py`, `masora/cli.py`,
+  `masora/status.py`, `masora/sync.py`, `masora/diagnostics.py`,
+  tests/, FORMAT.md, SPEC.md, MASORA_DESIGN.md §12 item 6 + §6.2,
+  docs/CPPGRAPH_INTEGRATION.md, docs/ARCHITECTURE.md,
+  docs/TROUBLESHOOTING.md, README.md.)
+
 - **Wave 4: the `recheck` tool** (DESIGN-replay-recheck-same-as.md §3.2 —
   guided re-verification of ONE claim version against the CURRENT checkout +
   graph; the MCP surface is now eleven tools): `recheck` collects the fresh

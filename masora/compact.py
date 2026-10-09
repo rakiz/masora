@@ -72,6 +72,11 @@ class CompactPlan:
     diverged: list[Diag]
     warnings: list[Diag]
     rehomes: list[RehomePlan] = field(default_factory=list)
+    # Aliased lineages (an active `same-as`), skipped at PLAN level — both
+    # tombstoning and --rehome: no witness selection, no event removal,
+    # every version kept (DESIGN-replay-recheck-same-as.md §4); named here
+    # for compact's output.
+    skipped_aliased: list[str] = field(default_factory=list)
 
 
 def run(base_dir: Path, yes: bool = False, rehome: bool = False) -> int:
@@ -185,8 +190,12 @@ def select_witness(
     An active version's own refutation history — a refute neutralized by an
     unrefute or a refute-of-refute — stays pure history: its activity
     outcome (active) is sustained by the absence of any surviving refute,
-    the same way a kept verify's doubt/undoubt chain is dropped. Everything
-    else is pure history.
+    the same way a kept verify's doubt/undoubt chain is dropped. Every
+    `same-as` event AND every refute targeting one is MUST-KEEP: the dedup
+    pointer and its escape hatch survive any witness (even a hypothetical
+    one over the lineage could not drop the alias or the refute that lifts
+    it — DESIGN-replay-recheck-same-as.md §4). Everything else is pure
+    history.
     """
     claim_ids = {e.id for e in events if e.kind == "claim"}
     versions = sorted(claim_ids, reverse=True)
@@ -194,6 +203,11 @@ def select_witness(
     active_versions = [v for v in eligible_desc if activity.get(v, False)]
     effective: str | None = None
     kept: set[str] = set()
+    same_as_ids = {e.id for e in events if e.kind == "same-as"}
+    kept.update(same_as_ids)
+    for e in events:
+        if e.kind == "refute" and e.targets in same_as_ids:
+            kept.add(e.id)
     if eligible_desc:
         # Universal witness (§12.16): every eligible version's claim survives
         # verbatim — the founder included (it is an eligible version) — so
@@ -232,7 +246,11 @@ def select_witness(
 
 
 def observable_state(fold: LineageFold, activity: dict[str, bool], versions: list[str]) -> tuple:
-    """The fold-derived state a compaction must preserve (MASORA_DESIGN.md §6.2)."""
+    """The fold-derived state a compaction must preserve (MASORA_DESIGN.md §6.2).
+
+    `alias_of` is part of the observable state (fail-closed): a lineage
+    whose same-as alias state changed diverges (E-COMPACT-DIVERGE) rather
+    than silently compacting under a changed identity."""
     return (
         fold.displayed,
         fold.restored,
@@ -244,6 +262,7 @@ def observable_state(fold: LineageFold, activity: dict[str, bool], versions: lis
         fold.verification_snapshots,
         fold.sources,
         fold.doubted,
+        fold.alias_of,
         tuple(sorted((v, activity.get(v, False)) for v in versions)),
     )
 
@@ -263,8 +282,29 @@ def _build_plan(base_dir: Path, known: set[str] | None, rehome: bool = False) ->
     warnings: list[Diag] = []
     tombstone_pairs: set[tuple[str, str]] = set()
     rehomes: list[RehomePlan] = []
+    skipped_aliased: list[str] = []
+    # The base-wide founder set the same-as alias step resolves `canonical`
+    # against (fold.py) — compact folds the whole base, so it can supply it.
+    founders = frozenset(
+        record.lineage
+        for record in records
+        if record.kind == "claim" and record.id == record.lineage
+    )
     for lineage in sorted(by_lineage):
-        item, diverge = _plan_lineage(lineage, by_lineage[lineage], known)
+        item, diverge = _plan_lineage(lineage, by_lineage[lineage], known, founders)
+        if item is None:
+            # Aliased at PLAN level: no witness, no removal, no rehome —
+            # every version kept.
+            skipped_aliased.append(lineage)
+            plans.append(
+                LineagePlan(
+                    lineage=lineage,
+                    kept=sorted(by_lineage[lineage], key=lambda r: r.id),
+                    dropped=[],
+                    dropped_unpublished=0,
+                )
+            )
+            continue
         plans.append(item)
         diverged.extend(diverge)
         warnings.extend(item.warnings)
@@ -285,6 +325,7 @@ def _build_plan(base_dir: Path, known: set[str] | None, rehome: bool = False) ->
         diverged=diverged,
         warnings=warnings,
         rehomes=rehomes,
+        skipped_aliased=skipped_aliased,
     )
 
 
@@ -326,8 +367,15 @@ def _proof_assignments(
 
 
 def _plan_lineage(
-    lineage: str, records: list[EventRecord], known: set[str] | None
-) -> tuple[LineagePlan, list[Diag]]:
+    lineage: str, records: list[EventRecord], known: set[str] | None, founders: frozenset[str]
+) -> tuple[LineagePlan | None, list[Diag]]:
+    """One lineage's compaction plan, or None when the lineage is actively
+    ALIASED — the plan-level skip (DESIGN-replay-recheck-same-as.md §4): no
+    witness selection, no event removal, every version kept, for BOTH
+    tombstoning and --rehome. The fail-closed proofs stay valid regardless
+    of plan regressions: `observable_state` carries `alias_of`, and
+    `select_witness` must-keeps every same-as event and every refute
+    targeting one."""
     events = [_to_event(record) for record in records]
     by_id = {record.id: record for record in records}
     claims = sorted((record for record in records if record.kind == "claim"), key=lambda r: r.id)
@@ -335,6 +383,9 @@ def _plan_lineage(
     has_founder = founder is not None and founder.kind == "claim"
     eligible = [record.id for record in claims if record.id == lineage or has_founder]
     activity = resolve_activity(events)
+    fold = fold_lineage(lineage, events, activity, eligible, canonical_founders=founders)
+    if fold.alias_of is not None:
+        return None, []
     kept = select_witness(lineage, events, eligible, activity)
     witness = [e for e in events if e.id in kept]
     wit_activity = resolve_activity(witness)
@@ -438,6 +489,7 @@ def _to_event(record: EventRecord) -> Event:
         targets=record.targets,
         source=record.source,
         contradicts=record.contradicts,
+        canonical=record.canonical,
         verified_at=timestamp if record.kind == "verify" else None,
         recorded_at=timestamp if record.kind != "verify" else None,
     )
@@ -497,6 +549,11 @@ def _append_deleted_events(base_dir: Path, pairs: set[tuple[str, str]]) -> None:
 
 
 def _print_plan(plan: CompactPlan, rehome: bool = False) -> None:
+    if plan.skipped_aliased:
+        print(
+            f"skipped: {len(plan.skipped_aliased)} lineage(s) — aliased (an active same-as;"
+            " compact never touches a duplicate's events): " + ", ".join(plan.skipped_aliased)
+        )
     for item in plan.lineages:
         if not item.dropped:
             continue
@@ -547,4 +604,5 @@ def _status_tuple(envelope: dict) -> tuple:
         verification["source"],
         verification["verified_at"],
         tuple(envelope["sources"]),
+        envelope.get("alias_of"),
     )

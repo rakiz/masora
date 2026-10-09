@@ -17,7 +17,7 @@ from masora.fold import (
     sel,
 )
 
-KINDS = ("claim", "verify", "doubt", "undoubt", "refute", "unrefute")
+KINDS = ("claim", "verify", "doubt", "undoubt", "refute", "unrefute", "same-as")
 ALLOWED_TARGET_KINDS = {
     "claim": frozenset(),
     "verify": frozenset({"claim"}),
@@ -25,6 +25,7 @@ ALLOWED_TARGET_KINDS = {
     "undoubt": frozenset({"doubt"}),
     "refute": frozenset(KINDS),
     "unrefute": frozenset({"refute"}),
+    "same-as": frozenset({"claim"}),
 }
 IDS = ["01J8Z3K000000000000000000" + c for c in "01234"]
 EXHAUSTIVE_SIZES = (1, 2, 3, 4)
@@ -73,6 +74,10 @@ def _event(kinds, combo, i) -> Event:
         source="llm"
         if kinds[i] == "verify" and i % 2 == 0
         else ("human" if kinds[i] == "verify" else None),
+        # The same-as canonical stub: resolvable under the alias tests'
+        # founder set, never the lineage itself (the same-as shape's
+        # required cross-lineage pointer).
+        canonical=IDS[4] if kinds[i] == "same-as" else None,
     )
 
 
@@ -850,3 +855,108 @@ def test_unprovable_contexts_reduce_to_the_legacy_walk(n):
                 assert new.restored is False
             checked += 1
     assert checked > 0
+
+
+# --- same-as alias: the single-lineage local properties (DESIGN §4) --------
+#
+# The alias step is an oracle-checked fold property like refute/undoubt: the
+# NEWEST ACTIVE same-as wins, and an active same-as with a resolvable
+# canonical stub makes every version a non-candidate. The CROSS-lineage
+# interaction (activation vs dangling vs tombstoned) is NOT an oracle
+# property — it is covered by the dedicated fixture tests (tests/test_same_as.py).
+
+ALIAS_FOUNDERS = frozenset({IDS[4]})
+
+
+def oracle_alias_of(events, activity):
+    """The alias step re-derived from the design text: the NEWEST ACTIVE
+    same-as event (by ULID) hands its canonical to the alias computation;
+    the stub resolves by construction (ALIAS_FOLDERS, never the lineage)."""
+    chosen = None
+    for e in events:
+        if (
+            e.kind == "same-as"
+            and activity.get(e.id, False)
+            and (chosen is None or e.id > chosen.id)
+        ):
+            chosen = e
+    return chosen.canonical if chosen is not None else None
+
+
+def test_same_as_alias_property_exhaustive():
+    checked = 0
+    for events in enumerate_graphs(3):
+        if has_cycle(list(events)):
+            continue
+        activity = resolve_activity(list(events))
+        claims = [e.id for e in events if e.kind == "claim"]
+        if not claims:
+            continue
+        fold = fold_lineage(
+            IDS[0], list(events), activity, claims, canonical_founders=ALIAS_FOUNDERS
+        )
+        expected = oracle_alias_of(list(events), activity)
+        assert fold.alias_of == expected, (events, activity)
+        if expected is not None:
+            # Every version is a non-candidate: nothing displays, the
+            # resolution is none, no counterfactual machinery fires.
+            assert fold.displayed is None
+            assert fold.resolution == "none"
+            assert fold.restored is False
+            assert fold.off_version is False
+            assert fold.verification_status == "unverified"
+            assert fold.verification_id is None
+            assert not fold.active_versions or all(
+                activity.get(v) is not None for v in fold.active_versions
+            )
+        else:
+            # No active alias: the normal fold — a displayed version is a
+            # live version.
+            assert fold.displayed is None or fold.displayed in fold.active_versions
+        checked += 1
+    assert checked > 0
+
+
+def test_refuting_the_same_as_restores_the_pre_same_as_fold():
+    c = Event(id=IDS[0], kind="claim", lineage=IDS[0])
+    v = Event(id=IDS[1], kind="verify", lineage=IDS[0], targets=IDS[0], source="llm")
+    sa = Event(id=IDS[2], kind="same-as", lineage=IDS[0], targets=IDS[0], canonical=IDS[4])
+    r = Event(id=IDS[3], kind="refute", lineage=IDS[0], targets=IDS[2])
+    activity = resolve_activity([c, v, sa, r])
+    assert activity[sa.id] is False  # refuted → the alias never activates
+    fold = fold_lineage(IDS[0], [c, v, sa, r], activity, [c.id], canonical_founders=ALIAS_FOUNDERS)
+    pre = fold_lineage(IDS[0], [c, v], resolve_activity([c, v]), [c.id])
+    assert fold.alias_of is None
+    assert fold.alias_dangling is False
+    for attr in ("displayed", "restored", "resolution", "verification_status", "verification_id"):
+        assert getattr(fold, attr) == getattr(pre, attr), attr
+
+
+def test_newest_active_same_as_wins_and_dangling_is_inactive():
+    c = Event(id=IDS[0], kind="claim", lineage=IDS[0])
+    older = Event(id=IDS[1], kind="same-as", lineage=IDS[0], targets=IDS[0], canonical=IDS[4])
+    newer = Event(id=IDS[2], kind="same-as", lineage=IDS[0], targets=IDS[0], canonical=IDS[3])
+    # Newest active wins even when an older event points elsewhere.
+    fold = fold_lineage(
+        IDS[0],
+        [c, older, newer],
+        resolve_activity([c, older, newer]),
+        [c.id],
+        canonical_founders={IDS[3], IDS[4]},
+    )
+    assert fold.alias_of == IDS[3]
+    # A dangling canonical (not in the founder set) leaves the alias
+    # INACTIVE: the lineage folds to its own resolution.
+    dangling = Event(id=IDS[2], kind="same-as", lineage=IDS[0], targets=IDS[0], canonical=IDS[3])
+    fold = fold_lineage(
+        IDS[0],
+        [c, dangling],
+        resolve_activity([c, dangling]),
+        [c.id],
+        outcomes={c.id: "match"},
+        canonical_founders={IDS[4]},
+    )
+    assert fold.alias_of is None
+    assert fold.alias_dangling is True
+    assert fold.displayed == c.id
+    assert fold.resolution == "current"

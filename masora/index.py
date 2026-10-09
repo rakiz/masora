@@ -39,7 +39,7 @@ from .schema import EventRecord, validate_event
 from .sync import SyncError, _tombstone_pairs, git_env, run_git
 from .ulid import is_ulid
 
-SCHEMA_VERSION = "6"
+SCHEMA_VERSION = "7"
 
 DDL = """
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -54,7 +54,8 @@ CREATE TABLE lineages (
     unknown INTEGER NOT NULL,
     unanchored INTEGER NOT NULL,
     off_version INTEGER NOT NULL,
-    context_ordering TEXT NOT NULL
+    context_ordering TEXT NOT NULL,
+    alias_of TEXT
 );
 CREATE TABLE versions (
     version TEXT PRIMARY KEY,
@@ -99,7 +100,7 @@ SELECT search.lineage, search.version, search.summary, lineages.displayed,
        lineages.resolution, lineages.verification, lineages.suspect,
        lineages.doubted, lineages.pending, lineages.unknown, lineages.unanchored,
        versions.refuted, versions.relation, lineages.off_version,
-       lineages.context_ordering, bm25(search)
+       lineages.context_ordering, lineages.alias_of, bm25(search)
 FROM search JOIN lineages ON lineages.lineage = search.lineage
 JOIN versions ON versions.version = search.version
 WHERE search MATCH ?
@@ -121,7 +122,7 @@ SELECT search.lineage, search.version, search.summary, lineages.displayed,
        lineages.resolution, lineages.verification, lineages.suspect,
        lineages.doubted, lineages.pending, lineages.unknown, lineages.unanchored,
        versions.refuted, versions.relation, lineages.off_version,
-       lineages.context_ordering, NULL
+       lineages.context_ordering, lineages.alias_of, NULL
 FROM search JOIN lineages ON lineages.lineage = search.lineage
 JOIN versions ON versions.version = search.version
 WHERE search.version = ?
@@ -132,7 +133,7 @@ SELECT search.lineage, search.version, search.summary, lineages.displayed,
        lineages.resolution, lineages.verification, lineages.suspect,
        lineages.doubted, lineages.pending, lineages.unknown, lineages.unanchored,
        versions.refuted, versions.relation, lineages.off_version,
-       lineages.context_ordering, NULL
+       lineages.context_ordering, lineages.alias_of, NULL
 FROM lineages JOIN search ON search.version = COALESCE(
     lineages.displayed,
     (SELECT versions.version FROM versions WHERE versions.lineage = lineages.lineage
@@ -174,7 +175,8 @@ def _hit_from_row(
         relation=row[12],
         off_version=bool(row[13]),
         context_ordering=row[14],
-        rank=row[15] if isinstance(row[15], float) else float("inf"),
+        alias_of=row[15],
+        rank=row[16] if isinstance(row[16], float) else float("inf"),
         matched_questions=matched_questions,
         matched_keywords=matched_keywords,
     )
@@ -226,7 +228,7 @@ def search_index(db: Path, query: str, any_version: bool = False) -> list[Search
 
 def search_index_capped(
     db: Path, query: str, any_version: bool = False
-) -> tuple[list[SearchHit], int]:
+) -> tuple[list[SearchHit], int, int]:
     """Run the FTS query over THREE tables — the content (summary + statement),
     the per-question and the per-keyword tables — and union the hits by
     version; raises IndexingError for missing/corrupt index. Every hit carries
@@ -241,15 +243,20 @@ def search_index_capped(
     archaeology belongs to a future history tool). The `*` query is the
     match-all sentinel: it bypasses FTS and enumerates every indexed lineage
     once as its effective version (mode-independent), with no matched
-    questions/keywords.
+    questions/keywords. In EVERY mode, hits on an actively-aliased lineage
+    (a `same-as` alias, `alias_of` non-null) are HIDDEN from the result —
+    the duplicate's knowledge displays from its canonical lineage (owner
+    §6.5) — and reported in the returned `hidden_dupes` count, which the
+    caller renders as the "N more matched, deduplicated" note;
+    `masora explain` reaches them on demand.
 
     The user query is never passed to FTS raw — `fts_match_expression` builds
     a quoted prefix-term expression from it (a natural-language or
     code-identifier query degrades to a possibly-empty match, never a syntax
     error). Results are ranked by bm25 (best first; question/keyword-only hits
     rank after content hits), CAPPED at `SEARCH_CAP` hits and the returns are
-    `(hits, total_matches)` — the caller reports the omitted count (SPEC:
-    every cap is reported).
+    `(hits, total_matches, hidden_dupes)` — the caller reports the omitted
+    count (SPEC: every cap is reported).
     """
     if not query.strip():
         raise IndexingError(Diag("error", E_IDX_QUERY, "empty FTS query"))
@@ -269,10 +276,11 @@ def search_index_capped(
             hits = sorted(
                 (_hit_from_row(r, ()) for r in rows), key=lambda h: (h.lineage, h.version)
             )
-            return hits, len(hits)
+            visible = [h for h in hits if h.alias_of is None]
+            return visible, len(visible), len(hits) - len(visible)
         expression = fts_match_expression(query)
         if not expression:
-            return [], 0
+            return [], 0, 0
         try:
             rows = conn.execute(SEARCH_SQL, (expression,)).fetchall()
             question_rows = conn.execute(QUESTIONS_SQL, (expression,)).fetchall()
@@ -310,13 +318,15 @@ def search_index_capped(
             hits = {v: h for v, h in hits.items() if h.version == effective.get(h.lineage)}
     finally:
         conn.close()
+    hidden = sum(1 for h in hits.values() if h.alias_of is not None)
+    hits = {v: h for v, h in hits.items() if h.alias_of is None}
     ranked = sorted(hits.values(), key=lambda h: (h.rank, h.lineage, h.version))
-    return ranked[:SEARCH_CAP], len(ranked)
+    return ranked[:SEARCH_CAP], len(ranked), hidden
 
 
 def search_symbol_capped(
     db: Path, symbol: str, any_version: bool = False
-) -> tuple[list[SearchHit], int]:
+) -> tuple[list[SearchHit], int, int]:
     """Find the claims anchored to a symbol name — the no-cppgraph fallback.
 
     Matches the anchors table's `identity` column (for the `code` provider the
@@ -328,10 +338,12 @@ def search_symbol_capped(
     keeps every active version and never returns refuted ones. Pure index
     SQL — no graph store, no event-file reads. An unknown symbol is no
     matches, never an error; a blank name matches nothing. Returns
-    `(hits, total_matches)` capped at `SEARCH_CAP` like the FTS path.
+    `(hits, total_matches, hidden_dupes)` capped at `SEARCH_CAP` like the
+    FTS path; hits on an actively-aliased lineage are HIDDEN and counted in
+    `hidden_dupes` (same-as dedup, owner §6.5 — see `search_index_capped`).
     """
     if not symbol.strip():
-        return [], 0
+        return [], 0, 0
     if not db.is_file():
         raise IndexingError(
             Diag("error", E_IDX_NOINDEX, f"no index at {db} — build it with masora index")
@@ -367,8 +379,11 @@ def search_symbol_capped(
             hits = {v: h for v, h in hits.items() if h.version == effective.get(h.lineage)}
     finally:
         conn.close()
-    ranked = sorted(hits.values(), key=lambda h: (h.lineage, h.version))
-    return ranked[:SEARCH_CAP], len(ranked)
+    hidden = sum(1 for h in hits.values() if h.alias_of is not None)
+    ranked = sorted(
+        (h for h in hits.values() if h.alias_of is None), key=lambda h: (h.lineage, h.version)
+    )
+    return ranked[:SEARCH_CAP], len(ranked), hidden
 
 
 def search_symbol(db: Path, symbol: str, any_version: bool = False) -> list[SearchHit]:
@@ -439,6 +454,11 @@ class SearchHit:
     relation: str | None = None
     off_version: bool = False
     context_ordering: str = "exact"
+    # The same-as alias (DESIGN-replay-recheck-same-as.md §4): the canonical
+    # LINEAGE ULID when the hit's lineage is actively aliased — such hits
+    # are HIDDEN from search results (owner §6.5) and surface only in the
+    # deduplicated omitted count; explain/history reach them on demand.
+    alias_of: str | None = None
     rank: float = float("inf")
     matched_questions: tuple[str, ...] = ()
     matched_keywords: tuple[str, ...] = ()
@@ -475,6 +495,16 @@ SEARCH_CAP = 20
 def search_omitted_line(omitted: int, query: str) -> str:
     """The cap report appended to CLI/MCP search output when hits were cut."""
     return f"... {omitted} more — masora search '{query}'"
+
+
+def search_dedup_line(hidden: int) -> str:
+    """The dedup report for hits HIDDEN because their lineage is aliased by a
+    `same-as` (owner §6.5): never rendered as results, only as a count —
+    explain/history reach an aliased lineage on demand."""
+    return (
+        f"... {hidden} more matched, deduplicated — lineages aliased by same-as are hidden"
+        " from search (masora explain reaches them)"
+    )
 
 
 def search_result_lines(hits: list[SearchHit]) -> list[str]:
@@ -994,6 +1024,13 @@ def _resolve_all(
     # The adapter runs ONCE per build: the prober carries the shared probe
     # memo and budget across lineages, and the ascending-lineage-id loop order
     # below makes the budget consumption deterministic (§6.2).
+    # The base-wide founder set the same-as alias step resolves `canonical`
+    # against (fold.py) — the build sees the whole base.
+    founders = frozenset(
+        lineage
+        for lineage, events in by_lineage.items()
+        if any(pe.record.kind == "claim" and pe.record.id == lineage for pe in events)
+    )
     for lineage in sorted(by_lineage):
         events = by_lineage[lineage]
         claims = [pe for pe in events if pe.record.kind == "claim"]
@@ -1027,6 +1064,7 @@ def _resolve_all(
             edge_snapshots=edge_snapshots,
             pending_ids=pending_ids,
             contexts=relations,
+            canonical_founders=founders,
         )
         results.append(
             LineageEntry(
@@ -1048,6 +1086,7 @@ def _fold_event(pe: ParsedEvent) -> Event:
         lineage=r.lineage,
         targets=r.targets,
         source=r.source,
+        canonical=r.canonical,
         verified_at=timestamp if r.kind == "verify" else None,
         recorded_at=timestamp if r.kind != "verify" else None,
         snapshots=pe.snapshots,
@@ -1078,7 +1117,7 @@ def _write_db(
         for entry in entries:
             status = entry.status
             conn.execute(
-                "INSERT INTO lineages VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO lineages VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     status.lineage,
                     status.displayed,
@@ -1091,6 +1130,7 @@ def _write_db(
                     int(status.unanchored),
                     int(status.off_version),
                     entry.ordering,
+                    status.alias_of,
                 ),
             )
             for claim in entry.claims:

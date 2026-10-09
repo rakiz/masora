@@ -53,15 +53,15 @@ def history_lineage(base_dir: Path, target_id: str) -> str:
         raise HistoryError(*pre.errors)
     records = _lineage_records(base_dir, target_id)
     if not records:
-        return _resolve_indirect(base_dir, target_id)
+        return _resolve_indirect(base_dir, target_id, pre.founder_lineages)
     # An event ULID (verify, doubt, refute, …) names its lineage: the chain
     # is the lineage's, never a single-event render.
     if not any(record.kind == "claim" and record.id == target_id for record in records):
         records = _lineage_records(base_dir, records[0].lineage)
-    return _history(base_dir, records[0].lineage, records)
+    return _history(base_dir, records[0].lineage, records, pre.founder_lineages)
 
 
-def _resolve_indirect(base_dir: Path, target_id: str) -> str:
+def _resolve_indirect(base_dir: Path, target_id: str, canonical_founders) -> str:
     """The unknown-id paths: a unique lineage-id prefix resolves, several
     candidates are refused with the list, a tombstoned lineage renders its
     tombstone, anything else is E-HISTORY-UNKNOWN."""
@@ -73,7 +73,7 @@ def _resolve_indirect(base_dir: Path, target_id: str) -> str:
     prefix = sorted(lineage for lineage in lineages if lineage.startswith(target_id) and target_id)
     if len(prefix) == 1:
         records = _lineage_records(base_dir, prefix[0])
-        return _history(base_dir, prefix[0], records)
+        return _history(base_dir, prefix[0], records, canonical_founders)
     if len(prefix) > 1:
         raise HistoryError(
             Diag(
@@ -191,7 +191,9 @@ def _event_block(
     return lines
 
 
-def _history(base_dir: Path, lineage_id: str, records: list[EventRecord]) -> str:
+def _history(
+    base_dir: Path, lineage_id: str, records: list[EventRecord], canonical_founders
+) -> str:
     by_id = {record.id: record for record in records}
     fold_events: list[Event] = [_fold_event(record) for record in records]
     claims = [record for record in records if record.kind == "claim"]
@@ -202,8 +204,22 @@ def _history(base_dir: Path, lineage_id: str, records: list[EventRecord]) -> str
     outcomes = compose_outcomes(version_data, {})
     founder_present = any(record.id == lineage_id for record in claims)
     eligible = [r.id for r in claims if r.id == lineage_id or founder_present]
-    status = resolve_lineage(lineage_id, version_data, fold_events, {}, edge_snapshots={})
-    fold = fold_lineage(lineage_id, fold_events, activity, eligible, outcomes=outcomes)
+    status = resolve_lineage(
+        lineage_id,
+        version_data,
+        fold_events,
+        {},
+        edge_snapshots={},
+        canonical_founders=canonical_founders,
+    )
+    fold = fold_lineage(
+        lineage_id,
+        fold_events,
+        activity,
+        eligible,
+        outcomes=outcomes,
+        canonical_founders=canonical_founders,
+    )
     refuters: dict[str, list[str]] = {}
     undoubters: dict[str, list[str]] = {}
     for record in records:
@@ -216,6 +232,26 @@ def _history(base_dir: Path, lineage_id: str, records: list[EventRecord]) -> str
     for record in records:
         lines.extend(_event_block(base_dir, record, by_id, activity, refuters, undoubters, ids))
     lines.append("  folded status:")
+    # The same-as pointer (DESIGN-replay-recheck-same-as.md §4): the chain
+    # above already rendered the same-as event in full — the footer names the
+    # alias state so the folded story is self-contained.
+    if fold.alias_of is not None:
+        lines.append(f"    same-as: duplicate of lineage {fold.alias_of}")
+    elif fold.alias_dangling:
+        chosen = next(
+            (
+                record.canonical
+                for record in sorted(
+                    (r for r in records if r.kind == "same-as"), key=lambda r: r.id
+                )
+                if activity.get(record.id, False)
+            ),
+            None,
+        )
+        lines.append(
+            f"    same-as: canonical {chosen or '?'} does not resolve — alias INACTIVE"
+            " (flagged suspect)"
+        )
     lines.append(f"    displayed version: {fold.displayed or 'none'}")
     if not fold.active_versions:
         # Every version refuted is anchor-independent: `none` is a fold FACT

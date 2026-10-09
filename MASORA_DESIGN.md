@@ -265,6 +265,10 @@ The rules (all over `sel`, uniformly):
 
 Resolution stays the closed enum `current | stale | restored | none` (plus
 the `unknown` shadow); `off-version` is a FLAG, never a resolution value.
+The same-as alias (docs/DESIGN-replay-recheck-same-as.md §4) rides the fold
+as a nullable `alias_of` field — the canonical lineage's ULID when an active
+`same-as` resolves there (the lineage then resolves `none` with nothing of
+its own displayed), None otherwise; the ENUM is not amended.
 
 Properties:
 
@@ -438,7 +442,7 @@ knowledge/
   thereafter, never an identity, never renamed; optional for hand-made trees
   (a bare `<ulid>/` directory is equally valid).
 - Suffix gives the event kind: `.claim`, `.verify`, `.doubt`, `.undoubt`,
-  `.refute`, `.unrefute` (later `.same-as`). Verification is an event (§12 item 5):
+  `.refute`, `.unrefute`, `.same-as`. Verification is an event (§12 item 5):
   promoting or re-verifying appends a file, nothing is ever edited in place.
 - Month bucket avoids tens of thousands of entries per dir while staying readable.
 - **Layout is convention, not law**: `masora check` validates content (unique
@@ -487,7 +491,11 @@ store.
 
 Known future problem: two people independently create two lineages for the same
 knowledge. The index can flag lineages sharing anchors with similar statements; a
-`same-as` event file merges them. Postpone.
+`same-as` event file merges them — *un-postponed and settled 2026-10-08*: the
+event (a `canonical` field pointing at the canonical lineage's founder, the
+format's one cross-lineage reference) is implemented per
+docs/DESIGN-replay-recheck-same-as.md §4 (an alias on the fold, never a merge
+of events; append-only preserved).
 
 ## 8. Publication workflow (git)
 
@@ -642,7 +650,7 @@ per-symbol hashing.
 ## 12. Open questions
 
 Settled 2026-09-25 with the design owner (decisions recorded here, reflected in
-SPEC.md). Items 6 and 8 remain postponed.
+SPEC.md). Item 6 was un-postponed 2026-10-08 (see above); item 8 remains postponed.
 
 9. **MCP transport** — *settled 2026-09-29*: a hand-rolled minimal MCP stdio
    server (`masora mcp`), no SDK — the zero-runtime-dependency ethos (pyyaml
@@ -713,7 +721,7 @@ SPEC.md). Items 6 and 8 remain postponed.
    "not suspect". Neighbour body changes are ignored. `suspect` is computed in
    the index only (§6.2 rule unchanged) and composes with `stale`.
 5. **Frontmatter schema & event kinds** — *settled 2026-09-25*: six event kinds — `.claim`, `.verify`,
-   `.doubt`, `.undoubt`, `.refute`, `.unrefute` (`.same-as` later). Verification
+   `.doubt`, `.undoubt`, `.refute`, `.unrefute`, `.same-as`. Verification
    is an event, not a claim field: no `.md` file is ever modified after creation
    (§6.4's merge-conflict-freedom now holds for every event); promotion and
    re-verification append files; the index folds the newest `.verify` per target
@@ -758,9 +766,15 @@ SPEC.md). Items 6 and 8 remain postponed.
    refuting a `.verify` (or `.doubt`) event makes the index ignore that event
    when folding. `masora check` validates the schema and
    the append-only history — content-based, never location-based (§7).
-6. **Duplicate lineages (`same-as`)** — postponed (unchanged). ULIDs make the
-   future event purely additive; search flags possible duplicates instead of
-   claiming deduplication.
+6. **Duplicate lineages (`same-as`)** — *un-postponed, settled 2026-10-08* (was
+   "postponed (unchanged)"): implemented as a new event kind with a `canonical`
+   field pointing at the canonical lineage's FOUNDER — a duplicate is not false
+   (a refute would mis-render it as negative knowledge), so the alias is the
+   fold's `alias_of` (a nullable canonical-lineage ULID, resolution `none`,
+   knowledge displays from the canonical lineage), never a merge of events and
+   never an amendment to the CLOSED resolution enum. Full semantics:
+   docs/DESIGN-replay-recheck-same-as.md §4. ULIDs made the event purely
+   additive, as predicted.
 7. **Non-code provider interface** — *settled* (shape only; `file`/`url`
    implementations stay out of Phase 1): `resolve(ref) → identity | outcome`,
    `fingerprint(identity) → content hash`, `replay(query)` optional and

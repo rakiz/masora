@@ -9,7 +9,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from helpers import OMIT, ULID_L2, make_claim, make_doubt, make_verify, write_event
+from helpers import OMIT, ULID_L2, make_claim, make_doubt, make_same_as, make_verify, write_event
 
 from masora.cli import main
 from masora.config import bases_root
@@ -973,3 +973,159 @@ def test_facts_v3_doc_shape_v2_fields_still_present(tmp_path, base, capsys):
         "context_ordering",
         "anchor_leaf",
     }
+
+
+# --- contract v4: the same-as alias (docs/CPPGRAPH_INTEGRATION.md §3.0) -----
+
+
+def test_facts_v3_has_no_alias_of_field(tmp_path, base, capsys):
+    repo, head = make_repo(tmp_path)
+    uid = "01J8Z3K0000000000000000000"
+    write_event(base, f"2026-09/x/{uid}.claim.md", claim_event(uid, repo, head, [SYM_A]))
+    assert build_index(base, repo).errors == []
+
+    code, document, _err = facts(capsys, repo, symbol=SYM_A)
+
+    assert code == 0
+    assert document["contract_version"] == 3
+    (fact,) = document["facts"]
+    assert "alias_of" not in fact
+
+
+def test_facts_v4_pointer_fact_when_alias_active(tmp_path, base, capsys):
+    repo, head = make_repo(tmp_path)
+    dup = "01J8Z3K0000000000000000000"
+    canonical = "01J8Z3K0000000000000000006"
+    same_as = "01J8Z3K0000000000000000007"
+    write_event(base, f"2026-09/x/{dup}.claim.md", claim_event(dup, repo, head, [SYM_A]))
+    write_event(
+        base, f"2026-09/y/{canonical}.claim.md", claim_event(canonical, repo, head, [SYM_A])
+    )
+    write_event(
+        base,
+        f"2026-09/x/{same_as}.same-as.md",
+        make_same_as(same_as, dup, dup, canonical),
+    )
+    assert build_index(base, repo).errors == []
+
+    code, document, err = facts(capsys, repo, symbol=SYM_A)
+
+    assert code == 0 and err == ""
+    assert document["contract_version"] == 4
+    assert document["lineages_matched"] == 2
+    pointer, normal = document["facts"]
+    # The pointer fact: SAME-AS envelope with the CANONICAL founder's summary,
+    # resolution none, NO content payload (pointer-only).
+    assert pointer["lineage"] == dup
+    assert pointer["alias_of"] == canonical
+    assert pointer["resolution"] == "none"
+    assert pointer["summary"] == (f"SAME-AS: One line summary — duplicate of lineage {canonical}")
+    assert pointer["anchors"] == []
+    assert pointer["anchors_matched"] == []
+    assert pointer["anchor_leaf"] is None
+    assert pointer["source"] is None
+    assert pointer["name"] is None
+    assert pointer["effort"] is None
+    assert pointer["established_relation"] is None
+    assert pointer["established_commit"] is None
+    # The canonical lineage's own fact follows, alias_of null, content intact.
+    assert normal["lineage"] == canonical
+    assert normal["alias_of"] is None
+    assert normal["summary"] == "One line summary"
+    assert normal["anchors_matched"] == [SYM_A]
+
+
+def test_facts_v4_requires_alias_of_on_every_fact(tmp_path, base, capsys):
+    repo, head = make_repo(tmp_path)
+    dup = "01J8Z3K0000000000000000000"
+    canonical = "01J8Z3K0000000000000000006"
+    same_as = "01J8Z3K0000000000000000007"
+    # Only the canonical lineage matches the symbol; the aliased one is
+    # filtered out — but its presence still flips the document to v4.
+    write_event(base, f"2026-09/x/{dup}.claim.md", claim_event(dup, repo, head, [SYM_B]))
+    write_event(
+        base, f"2026-09/y/{canonical}.claim.md", claim_event(canonical, repo, head, [SYM_A])
+    )
+    write_event(
+        base,
+        f"2026-09/x/{same_as}.same-as.md",
+        make_same_as(same_as, dup, dup, canonical),
+    )
+    assert build_index(base, repo).errors == []
+
+    code, document, _err = facts(capsys, repo, symbol=SYM_A)
+
+    assert code == 0
+    assert document["contract_version"] == 4
+    (fact,) = document["facts"]
+    assert fact["lineage"] == canonical
+    assert fact["alias_of"] is None
+
+
+def test_facts_v4_pointer_uses_the_canonical_founders_summary(tmp_path, base, capsys):
+    """The pointer's readability summary names the CANONICAL founder's
+    summary — never the aliased (duplicate) lineage's own."""
+    repo, head = make_repo(tmp_path)
+    dup = "01J8Z3K0000000000000000000"
+    canonical = "01J8Z3K0000000000000000006"
+    same_as = "01J8Z3K0000000000000000007"
+    write_event(
+        base,
+        f"2026-09/x/{dup}.claim.md",
+        claim_event(dup, repo, head, [SYM_A], summary="Duplicate written independently"),
+    )
+    write_event(
+        base,
+        f"2026-09/y/{canonical}.claim.md",
+        claim_event(canonical, repo, head, [SYM_A], summary="Canonical keep this one"),
+    )
+    write_event(
+        base,
+        f"2026-09/x/{same_as}.same-as.md",
+        make_same_as(same_as, dup, dup, canonical),
+    )
+    assert build_index(base, repo).errors == []
+
+    code, document, _err = facts(capsys, repo, symbol=SYM_A)
+
+    assert code == 0
+    assert document["contract_version"] == 4
+    pointer, _normal = document["facts"]
+    assert pointer["lineage"] == dup
+    assert pointer["summary"] == (
+        f"SAME-AS: Canonical keep this one — duplicate of lineage {canonical}"
+    )
+
+
+def test_facts_v4_pointer_truncates_the_summary_part_only(tmp_path, base, capsys):
+    """The ≤ 120-char bound truncates the founder-summary part: the
+    ` — duplicate of lineage <ULID>` suffix (and the ULID it names) always
+    survive."""
+    repo, head = make_repo(tmp_path)
+    dup = "01J8Z3K0000000000000000000"
+    canonical = "01J8Z3K0000000000000000006"
+    same_as = "01J8Z3K0000000000000000007"
+    write_event(
+        base,
+        f"2026-09/x/{dup}.claim.md",
+        claim_event(dup, repo, head, [SYM_A], summary="Duplicate"),
+    )
+    write_event(
+        base,
+        f"2026-09/y/{canonical}.claim.md",
+        claim_event(canonical, repo, head, [SYM_A], summary="Long summary text " * 6),
+    )
+    write_event(
+        base,
+        f"2026-09/x/{same_as}.same-as.md",
+        make_same_as(same_as, dup, dup, canonical),
+    )
+    assert build_index(base, repo).errors == []
+
+    code, document, _err = facts(capsys, repo, symbol=SYM_A)
+
+    assert code == 0
+    pointer, _normal = document["facts"]
+    assert len(pointer["summary"]) <= 120
+    assert pointer["summary"].endswith(f"duplicate of lineage {canonical}")
+    assert pointer["summary"].startswith("SAME-AS: ")

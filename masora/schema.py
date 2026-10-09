@@ -22,7 +22,7 @@ from .diagnostics import (
 )
 from .ulid import UlidError, validate_ulid
 
-KINDS = frozenset({"claim", "verify", "doubt", "undoubt", "refute", "unrefute"})
+KINDS = frozenset({"claim", "verify", "doubt", "undoubt", "refute", "unrefute", "same-as"})
 CLAIM_CLASS_VALUES = frozenset({"structural", "semantic"})
 SOURCE_VALUES = frozenset({"human", "llm", "graph"})
 # `graph` provenance is reserved for deriving tools; the MCP write path never
@@ -115,6 +115,24 @@ FORBIDDEN = {
             "keywords",
         }
     ),
+    "same-as": frozenset(
+        {
+            "actor",
+            "model",
+            "verified_at",
+            "snapshots",
+            "anchors",
+            "summary",
+            "statement",
+            "class",
+            "unanchored",
+            "unanchored_reason",
+            "contradicts",
+            "proof_query",
+            "questions",
+            "keywords",
+        }
+    ),
 }
 REQUIRED = {
     "claim": frozenset({"class", "source", "summary", "statement", "recorded_at", "unanchored"}),
@@ -123,6 +141,7 @@ REQUIRED = {
     "undoubt": frozenset({"targets", "source", "reason", "recorded_at"}),
     "refute": frozenset({"targets", "source", "reason", "recorded_at"}),
     "unrefute": frozenset({"targets", "source", "reason", "recorded_at"}),
+    "same-as": frozenset({"targets", "canonical", "source", "reason", "recorded_at"}),
 }
 OPTIONAL = {
     "claim": frozenset(
@@ -144,6 +163,7 @@ OPTIONAL = {
     "undoubt": frozenset({"name", "effort", "evidence"}),
     "refute": frozenset({"name", "effort", "evidence"}),
     "unrefute": frozenset({"name", "effort", "evidence"}),
+    "same-as": frozenset({"name", "effort", "evidence", "cost_tokens"}),
 }
 HEX_RE = re.compile(r"^[0-9a-f]+$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -177,6 +197,9 @@ class EventRecord:
     evidence_count: int | None
     questions: tuple[str, ...] = ()
     keywords: tuple[str, ...] = ()
+    # `same-as` only: the CANONICAL lineage's founder ULID — the format's
+    # first cross-lineage reference (FORMAT.md §4); None on every other kind.
+    canonical: str | None = None
 
 
 def validate_event(data: dict, kind: str, path: str) -> EventRecord:
@@ -516,6 +539,22 @@ def _validate_targeted(
                         )
                     )
             evidence_count = len(evidence)
+    canonical = None
+    cost_tokens = None
+    if kind == "same-as":
+        canonical = _ulid(data["canonical"], "canonical", path)
+        cost_tokens = data.get("cost_tokens")
+        if cost_tokens is not None and (
+            isinstance(cost_tokens, bool) or not isinstance(cost_tokens, int) or cost_tokens < 0
+        ):
+            raise CheckFailure(
+                Diag(
+                    "error",
+                    E_SCHEMA,
+                    f"cost_tokens must be an integer >= 0, got {cost_tokens!r}",
+                    path,
+                )
+            )
     return EventRecord(
         path=path,
         id=event_id,
@@ -526,7 +565,7 @@ def _validate_targeted(
         source=source,
         name=name,
         effort=effort,
-        cost_tokens=None,
+        cost_tokens=cost_tokens,
         claim_class=None,
         unanchored=False,
         anchor_identities=(),
@@ -537,6 +576,7 @@ def _validate_targeted(
         timestamp_commit=commit,
         timestamp_graph_commit=graph_commit,
         evidence_count=evidence_count,
+        canonical=canonical,
     )
 
 

@@ -69,7 +69,7 @@ def _print_tool() -> None:
     print("tool:")
     print(f"  version: {installed_version()}")
     print(f"  format_version: {SUPPORTED_FORMAT_VERSION}")
-    print(f"  facts contract_version: {CONTRACT_VERSION}")
+    print(f"  facts contract_version: {CONTRACT_VERSION} (4 when the base holds an active alias)")
     print(f"  index schema_version: {SCHEMA_VERSION}")
 
 

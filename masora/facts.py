@@ -33,6 +33,17 @@ matching counters `lineages_examined` / `lineages_matched` plus the
 `presence_hint` capability line (masora owns its wording so tool renames
 never drift cppgraph's literals — docs/CPPGRAPH_INTEGRATION.md §6).
 
+Contract v4 adds the same-as alias (DESIGN-replay-recheck-same-as.md §4,
+docs/CPPGRAPH_INTEGRATION.md §3.0): every fact carries a nullable
+`alias_of` (the canonical LINEAGE ULID, null on normal facts), and an
+actively-aliased lineage emits ONE pointer fact — resolution `none`, NO
+content payload (no anchors, no source), its summary the envelope
+`SAME-AS: <canonical founder's summary> — duplicate of lineage <canonical>`
+(readability only, never knowledge injection; the effective-version
+fallback is bypassed entirely). v4 is emitted ONLY when the index holds an
+active alias; bases without aliases keep emitting v3 unchanged, so a
+v3-only reader never needs the upgrade (docs/CPPGRAPH_INTEGRATION.md §3.0).
+
 Hard failures exit 1 with a diagnostic on stderr and nothing on stdout; the
 two warning classes are in-band and never errors: `stale_warning` (index
 drift on four axes — base HEAD, code HEAD, graph indexed commit, and
@@ -53,6 +64,14 @@ from .index import IndexingError, _open_index, index_db_path, index_stale
 from .write import WriteError, auto_base, origin_state
 
 CONTRACT_VERSION = 3
+# The v4 contract (same-as alias): emitted ONLY when the base holds an
+# active alias (docs/CPPGRAPH_INTEGRATION.md §3.0 — the softened cost).
+CONTRACT_VERSION_V4 = 4
+# The SAME-AS pointer-fact summary envelope; the bound is the shared
+# ≤ 120-char summary rule (a longer envelope is a shape violation on the
+# reader side — masora truncates deterministically).
+SAME_AS_PREFIX = "SAME-AS: "
+SAME_AS_SUFFIX = " — duplicate of lineage "
 # Rendered VERBATIM by cppgraph when zero facts render and zero lineages
 # were examined (docs/CPPGRAPH_INTEGRATION.md §6): masora owns the wording so
 # tool renames never drift cppgraph's literals.
@@ -154,11 +173,19 @@ def _facts(repo: Path, symbols: list[str] | None) -> dict:
     try:
         stale = index_stale(db, base_dir, repo)
         meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+        # The alias-conditional emission (docs/CPPGRAPH_INTEGRATION.md §3.0):
+        # v4 (with the per-fact `alias_of` field and pointer facts) ONLY when
+        # the base holds an active alias — v3 stays byte-identical otherwise.
+        has_aliases = (
+            conn.execute("SELECT COUNT(*) FROM lineages WHERE alias_of IS NOT NULL").fetchone()[0]
+            > 0
+        )
+        contract_version = CONTRACT_VERSION_V4 if has_aliases else CONTRACT_VERSION
         facts = []
         lineages_examined = 0
         for row in conn.execute(
             "SELECT lineage, displayed, resolution, verification, off_version,"
-            " context_ordering, suspect, doubted, pending, unknown, unanchored"
+            " context_ordering, alias_of, suspect, doubted, pending, unknown, unanchored"
             " FROM lineages ORDER BY lineage"
         ).fetchall():
             (
@@ -168,9 +195,25 @@ def _facts(repo: Path, symbols: list[str] | None) -> dict:
                 verification,
                 off_version,
                 ordering,
+                alias_of,
                 *flag_values,
             ) = row
             lineages_examined += 1
+            if alias_of is not None:
+                fact = _pointer_fact(
+                    conn,
+                    lineage,
+                    alias_of,
+                    resolution,
+                    verification,
+                    _flags(tuple(flag_values)),
+                    ordering,
+                    symbols,
+                    symbol_set,
+                )
+                if fact is not None:
+                    facts.append(fact)
+                continue
             effective = displayed
             if effective is None:
                 newest = conn.execute(
@@ -226,25 +269,26 @@ def _facts(repo: Path, symbols: list[str] | None) -> dict:
             # input for cppgraph's multi-symbol responses; null when no
             # symbols were passed (the document is then symbol-unbound).
             anchor_leaf = _anchor_leaf(matched[0]) if matched else None
-            facts.append(
-                {
-                    "lineage": lineage,
-                    "summary": summary,
-                    "resolution": resolution,
-                    "verification": verification,
-                    "flags": _flags(tuple(flag_values)),
-                    "source": source,
-                    "name": name,
-                    "effort": effort,
-                    "anchors": anchor_identities,
-                    "anchors_matched": matched,
-                    "anchor_leaf": anchor_leaf,
-                    "established_relation": established_relation,
-                    "established_commit": established_commit,
-                    "off_version": bool(off_version),
-                    "context_ordering": ordering,
-                }
-            )
+            fact = {
+                "lineage": lineage,
+                "summary": summary,
+                "resolution": resolution,
+                "verification": verification,
+                "flags": _flags(tuple(flag_values)),
+                "source": source,
+                "name": name,
+                "effort": effort,
+                "anchors": anchor_identities,
+                "anchors_matched": matched,
+                "anchor_leaf": anchor_leaf,
+                "established_relation": established_relation,
+                "established_commit": established_commit,
+                "off_version": bool(off_version),
+                "context_ordering": ordering,
+            }
+            if has_aliases:
+                fact["alias_of"] = None
+            facts.append(fact)
     finally:
         conn.close()
     # The hint carries only the empty-and-unexamined case: with facts present
@@ -253,7 +297,7 @@ def _facts(repo: Path, symbols: list[str] | None) -> dict:
     # (docs/CPPGRAPH_INTEGRATION.md §6).
     presence_hint = PRESENCE_HINT if not facts and lineages_examined == 0 else None
     return {
-        "contract_version": CONTRACT_VERSION,
+        "contract_version": contract_version,
         "repo_head": providers.repo_head(repo),
         "graph_commit": meta.get("graph_commit") or None,
         "stale_warning": stale,
@@ -261,4 +305,65 @@ def _facts(repo: Path, symbols: list[str] | None) -> dict:
         "lineages_matched": len(facts),
         "presence_hint": presence_hint,
         "facts": facts,
+    }
+
+
+def _pointer_fact(
+    conn,
+    lineage: str,
+    alias_of: str,
+    resolution: str,
+    verification: str,
+    flags: str,
+    ordering: str,
+    symbols: list[str] | None,
+    symbol_set: set[str] | None,
+) -> dict | None:
+    """The v4 SAME-AS pointer fact (docs/CPPGRAPH_INTEGRATION.md §3.0): NO
+    knowledge injection from the aliased lineage — the effective-version
+    fallback is bypassed entirely; the summary is the envelope
+    `SAME-AS: <canonical founder's summary> — duplicate of lineage
+    <canonical>` (readability only, ≤ 120 chars), the payload carries no
+    anchors and no provenance. The pointer appears when the lineage matches
+    the anchor filter — matched against the FOUNDER version's anchors (the
+    lineage's own v1); None when the filter excluded it."""
+    canonical_summary = ""
+    founder = conn.execute("SELECT summary FROM versions WHERE version = ?", (alias_of,)).fetchone()
+    if founder is not None and founder[0]:
+        canonical_summary = founder[0]
+    if symbol_set is not None:
+        matched = [
+            s
+            for s in symbols
+            if s
+            in [
+                identity[0]
+                for identity in conn.execute(
+                    "SELECT identity FROM anchors WHERE version = ?", (lineage,)
+                )
+            ]
+        ]
+        if not matched:
+            return None
+    # The ≤ 120-char bound truncates the SUMMARY part only: the suffix (and
+    # the canonical ULID it names) always survive.
+    budget = 120 - len(SAME_AS_PREFIX) - len(SAME_AS_SUFFIX) - len(alias_of)
+    summary = f"{SAME_AS_PREFIX}{canonical_summary[:budget]}{SAME_AS_SUFFIX}{alias_of}"
+    return {
+        "lineage": lineage,
+        "summary": summary,
+        "resolution": resolution,
+        "verification": verification,
+        "flags": flags,
+        "source": None,
+        "name": None,
+        "effort": None,
+        "anchors": [],
+        "anchors_matched": [],
+        "anchor_leaf": None,
+        "established_relation": None,
+        "established_commit": None,
+        "off_version": False,
+        "context_ordering": ordering,
+        "alias_of": alias_of,
     }

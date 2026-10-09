@@ -972,6 +972,7 @@ _KIND_LABELS = {
     "refute": ("refutation", "refutations"),
     "undoubt": ("undoubt", "undoubts"),
     "unrefute": ("unrefute", "unrefutes"),
+    "same-as": ("same-as", "same-as events"),
 }
 _KIND_VERBS = {
     "doubt": "doubted",

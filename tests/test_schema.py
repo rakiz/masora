@@ -3,9 +3,11 @@ from helpers import (
     OMIT,
     SHA,
     ULID_L1,
+    ULID_L2,
     apply_overrides,
     make_claim,
     make_doubt,
+    make_same_as,
     make_verify,
 )
 
@@ -953,3 +955,81 @@ def test_lines_stamp_canonical_reserialization_is_stable():
     text = render_event(data)
     reparsed = load_frontmatter(text, "test.md")
     assert render_event(reparsed) == text
+
+
+# --- same-as (DESIGN-replay-recheck-same-as.md §4) --------------------------
+
+
+def test_valid_same_as_round_trip():
+    data = make_same_as("01J8Z3K0000000000000000001", ULID_L1, ULID_L1, ULID_L2)
+    record = validate(data, "same-as")
+    assert record.canonical == ULID_L2
+    assert record.targets == ULID_L1
+    assert record.kind == "same-as"
+    assert record.evidence_count is None
+    assert record.cost_tokens is None
+
+
+def test_valid_same_as_with_optional_fields():
+    data = make_same_as(
+        "01J8Z3K0000000000000000001",
+        ULID_L1,
+        ULID_L1,
+        ULID_L2,
+        source="llm",
+        name="glm-5p3-flash",
+        effort="high",
+        evidence=["anchor overlap: 2 shared identities"],
+        cost_tokens=12000,
+    )
+    record = validate(data, "same-as")
+    assert record.evidence_count == 1
+    assert record.cost_tokens == 12000
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "verified_at",
+        "snapshots",
+        "anchors",
+        "statement",
+        "summary",
+        "class",
+        "unanchored",
+        "unanchored_reason",
+        "contradicts",
+        "proof_query",
+        "questions",
+        "keywords",
+    ],
+)
+def test_forbidden_field_on_same_as(field):
+    data = make_same_as("01J8Z3K0000000000000000001", ULID_L1, ULID_L1, ULID_L2, **{field: None})
+    expect_error(data, "same-as", E_SCHEMA)
+
+
+@pytest.mark.parametrize("field", ["targets", "canonical", "source", "reason", "recorded_at"])
+def test_missing_required_field_on_same_as(field):
+    data = make_same_as("01J8Z3K0000000000000000001", ULID_L1, ULID_L1, ULID_L2)
+    data.pop(field)
+    expect_error(data, "same-as", E_SCHEMA)
+
+
+def test_bad_ulid_in_canonical():
+    data = make_same_as(
+        "01J8Z3K0000000000000000001", ULID_L1, targets=ULID_L1, canonical="not-a-ulid"
+    )
+    expect_error(data, "same-as", E_ULID)
+
+
+def test_bad_cost_tokens_on_same_as():
+    data = make_same_as("01J8Z3K0000000000000000001", ULID_L1, ULID_L1, ULID_L2, cost_tokens=-1)
+    expect_error(data, "same-as", E_SCHEMA)
+
+
+def test_bad_filename_kind_for_same_as():
+    data = make_same_as("01J8Z3K0000000000000000001", ULID_L1, ULID_L1, ULID_L2)
+    with pytest.raises(CheckFailure) as exc:
+        validate_event(data, "refute", "test.refute.md")
+    assert exc.value.diag.code == E_FILENAME

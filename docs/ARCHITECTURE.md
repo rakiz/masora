@@ -128,7 +128,18 @@ FTS (`index`, searched by `search`).
    replay pass (below) replaces it with per-claim outcomes when it runs.
 8. Activity fixed point, then per-lineage fold; a v2+ version without a
    founder is warned (`W-FOUNDER`) and excluded from resolution (§7.8).
-9. Result: sorted diagnostics + one status envelope per lineage; exit 0
+9. The `same-as` semantic pass (DESIGN-replay-recheck-same-as.md §4), over
+   ACTIVE same-as events only: the NEWEST active one per lineage validates
+   its `canonical` — non-founder, same-lineage or tombstoned → `E-SAME-AS`
+   (fail-closed); absent → `W-DANGLING` with the alias INACTIVE; more than
+   one active → `W-SAME-AS-DUP` (newest by ULID wins). Then the lineage-
+   level chain check on the FOLDED state: a lineage whose active canonical
+   is itself actively aliased (A→B, or mutual A↔B — an event-level check
+   cannot see mutual aliasing, so this is one hop, lineage-level) is
+   `E-SAME-AS-CHAIN`; a refute of one side repairs the tree. An activated
+   alias carries `alias_of` (the canonical lineage ULID) on the fold and
+   the envelope.
+10. Result: sorted diagnostics + one status envelope per lineage; exit 0
    clean, 1 errors, 2 warnings only.
 
 Standalone `check` does no anchor resolution and no append-only diff — both
@@ -300,11 +311,22 @@ keep working. Sequencing:
    newest eligible version when every version is refuted — `resolution:
    none`; the newest existing version when the lineage is founderless) with
    every active verify of it (their `source`s feed the envelope), and every
-   active doubt on a kept verify. The set is closed over
+   active doubt on a kept verify. Every `same-as` event AND every refute
+   targeting one is MUST-KEEP (the dedup pointer and its escape hatch
+   survive any witness). The set is closed over
    `targets`/`contradicts` (a kept event's references must resolve) and over
    the active refute/unrefute/undoubt events targeting kept events (a kept
    event's activity must not flip); everything else is dropped. Correctness
    over compression: any ambiguity keeps.
+2b. **Plan-level skip of aliased lineages** (DESIGN-replay-recheck-same-as.md
+   §4): a lineage with an active `same-as` alias is compacted NOT AT ALL —
+   no witness selection, no event removal, every version kept, for BOTH
+   tombstoning and `--rehome` — and is named in compact's output ("N
+   lineages skipped: aliased"). The fail-closed proofs stay valid
+   regardless of plan regressions: `observable_state` and the tree-wide
+   `_status_tuple` carry `alias_of` (a changed alias state diverges,
+   `E-COMPACT-DIVERGE`, rather than silently compacting under a changed
+   identity).
 3. **The proof**: per lineage, `observable_state(fold_full) ==
    observable_state(fold_witness)` — displayed, restored, resolution,
    verification fields, sources, doubted and the activity state of every
@@ -578,7 +600,8 @@ and adds FTS5 search. Section references are to MASORA_DESIGN.md.
   on call-neighbourhood drift.
 - **Schema**: `meta` (schema_version, base_path, repo_path, base_head,
   graph_commit, graph_db, built_at), `lineages` (status-tuple columns +
-  `off_version` + `context_ordering`), `versions` (refuted flag +
+  `off_version` + `context_ordering` + `alias_of` — the same-as alias's
+  canonical LINEAGE ULID, NULL on every normal lineage), `versions` (refuted flag +
   summary/statement per claim version + `relation` — the §6.2 git context
   label, NULL when unprovable — + `established_commit`, the version's
   establishing `recorded_at.commit`), `anchors` (provider/identity/
@@ -588,7 +611,7 @@ and adds FTS5 search. Section references are to MASORA_DESIGN.md.
   unindexed) — one row per claim question (FORMAT.md §4), and the
   per-keyword FTS5 table `keywords` (keyword; version + keyword_ordinal
   unindexed) — one row per claim keyword (the alternate vocabulary, FORMAT.md
-  §4), so the matched question/keyword text can be surfaced. Schema version 6
+  §4), so the matched question/keyword text can be surfaced. Schema version 7
   (a foreign-version DB is
   refused with `E-IDX-CORRUPT` and `masora index` rebuilds — the index is
   disposable; §12.16(p): a schema bump needs no migration, rebuild the
@@ -612,7 +635,11 @@ and adds FTS5 search. Section references are to MASORA_DESIGN.md.
     `any_version` mode (MCP `any_version`, CLI `--any-version`) keeps hits on
     EVERY ACTIVE version instead — for archaeology of off-train knowledge —
     and refuted versions are never hits there (a future `history` tool owns
-    refuted archaeology). Every hit carries the v6 context: the hit version's
+    refuted archaeology). Hits on an actively-aliased lineage (a `same-as`
+    alias, `alias_of` non-null) are HIDDEN in every mode — the duplicate's
+    knowledge displays from its canonical lineage — and surface only in the
+    "N more matched, deduplicated" note; `masora explain` reaches them on
+    demand (owner §6.5). Every hit carries the v6 context: the hit version's
     OWN git relation (rendered `[established: <relation>]`, never borrowed
     from another version) and the lineage's `off_version` (in the flags) +
     `context_ordering` (rendered `[context: degraded]` on the lineage
@@ -807,7 +834,14 @@ index and prints ONE compact JSON document per the contract:
 `{contract_version, repo_head, graph_commit, stale_warning, facts[]}` — each
 fact carrying the status tuple, the effective version's provenance (`source`,
 `name`, `effort`), its full anchor-identity list (`anchors`) beside
-`anchors_matched`, and the git-context stamps of the DISPLAYED version
+`anchors_matched`, and the git-context stamps of the DISPLAYED version.
+Contract version 4 (docs/CPPGRAPH_INTEGRATION.md §3.0, the same-as alias) is
+emitted ONLY when the index holds an active alias — then every fact carries
+the nullable `alias_of` field and an actively-aliased lineage emits ONE
+pointer fact (`resolution: "none"`, NO content payload, the summary the
+`SAME-AS: <canonical founder's summary> — duplicate of lineage <canonical>`
+envelope, readability only); bases without aliases keep emitting v3
+unchanged
 (MASORA_DESIGN.md §6.2): `established_relation` (the contract enum
 `in_line | ahead | out_of_line | unknown` — the index's `relation_unknown`
 reported as `unknown`; null when nothing displays or the context was

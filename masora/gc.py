@@ -15,6 +15,7 @@ from uuid import uuid4
 
 from .checker import CheckResult, check_base
 from .diagnostics import (
+    E_GC_CANONICAL,
     E_GC_CHECK,
     E_GC_ULID,
     E_GC_UNKNOWN,
@@ -147,7 +148,35 @@ def _dedupe(lineages: list[str]) -> list[str]:
     return result
 
 
+def _refuse_canonical_gc(requested: list[str], pre: CheckResult) -> None:
+    """E-GC-CANONICAL (FORMAT.md §7.10, DESIGN-replay-recheck-same-as.md §4):
+    a lineage that is the `canonical` target of an ACTIVE `same-as` event
+    cannot be collected — a surviving lineage must never be left with a
+    dangling alias. The one exception is the batch cleanup: when EVERY
+    aliasing lineage is part of the SAME gc invocation, no surviving
+    lineage dangles and the cluster goes together (the escape hatch is
+    still append-only — refuting the same-as events). Deleting an ALIASED
+    lineage itself stays permitted: its same-as events point the other
+    way."""
+    requested_set = set(requested)
+    for lineage in requested:
+        aliasers = pre.same_as_targets.get(lineage, frozenset())
+        foreign = sorted(aliasers - requested_set)
+        if foreign:
+            raise GcError(
+                Diag(
+                    "error",
+                    E_GC_CANONICAL,
+                    f"lineage {lineage} is the canonical target of an active same-as event in"
+                    f" lineage(s) {', '.join(foreign)} — collecting it would dangle their alias"
+                    " (fail-closed). Refute the same-as event(s) first, or name every aliasing"
+                    " lineage in the SAME gc invocation (batch cleanup of a duplicate cluster)",
+                )
+            )
+
+
 def _build_plan(base_dir: Path, requested: list[str], pre: CheckResult) -> GcPlan:
+    _refuse_canonical_gc(requested, pre)
     try:
         pairs_local = _tombstone_pairs(
             (base_dir / "deleted.toml").read_bytes()

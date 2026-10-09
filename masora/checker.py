@@ -14,6 +14,8 @@ from .diagnostics import (
     E_FILENAME,
     E_LINEAGE,
     E_NOT_A_BASE,
+    E_SAME_AS,
+    E_SAME_AS_CHAIN,
     E_TARGET_KIND,
     E_TOMBSTONE_SHAPE,
     E_TOMBSTONED,
@@ -22,6 +24,7 @@ from .diagnostics import (
     W_DANGLING,
     W_FOUNDER,
     W_REPLAY,
+    W_SAME_AS_DUP,
     W_SKEW,
     Diag,
 )
@@ -31,7 +34,7 @@ from .schema import KINDS, EventRecord, validate_event
 from .ulid import validate_ulid
 
 FILENAME_RE = re.compile(
-    r"^(?P<ulid>[0-9A-Z]+)\.(?P<kind>claim|verify|doubt|undoubt|refute|unrefute)\.md$"
+    r"^(?P<ulid>[0-9A-Z]+)\.(?P<kind>claim|verify|doubt|undoubt|refute|unrefute|same-as)\.md$"
 )
 ALLOWED_TARGET_KINDS = {
     "verify": frozenset({"claim"}),
@@ -39,6 +42,7 @@ ALLOWED_TARGET_KINDS = {
     "undoubt": frozenset({"doubt"}),
     "refute": frozenset(KINDS),
     "unrefute": frozenset({"refute"}),
+    "same-as": frozenset({"claim"}),
 }
 
 
@@ -72,6 +76,12 @@ class CheckResult:
     tombstoned_events: frozenset[str] = frozenset()
     structural_count: int = 0
     structural_claims: list[StructuralClaim] = field(default_factory=list)
+    # Founder-claim ULIDs (lineages a `same-as` `canonical` may resolve to)
+    # and the ACTIVE same-as liveness map (canonical lineage → the lineages
+    # aliasing at it, ANY active same-as event — FORMAT.md §7.10): consumed
+    # by explain/history (alias rendering) and `masora gc` (E-GC-CANONICAL).
+    founder_lineages: frozenset[str] = frozenset()
+    same_as_targets: dict[str, frozenset[str]] = field(default_factory=dict)
 
     @property
     def errors(self) -> list[Diag]:
@@ -157,9 +167,16 @@ def check_base(base_dir: Path) -> CheckResult:
     ]
 
     envelopes: list[dict] = []
+    founder_lineages = frozenset(
+        r.lineage for r in valid if r.kind == "claim" and r.id == r.lineage
+    )
+    same_as_targets: dict[str, set[str]] = {}
     if not any(d.code == E_CYCLE for d in diags):
         activity = resolve_activity([_to_fold_event(r) for r in valid])
         lineages = sorted({r.lineage for r in valid})
+        same_as_paths = _check_same_as(valid, activity, by_id, founder_lineages, tombstoned, diags)
+        chain_edges: dict[str, str] = {}
+        chain_paths: dict[str, str] = {}
         for lineage in lineages:
             lineage_events = [_to_fold_event(r) for r in valid if r.lineage == lineage]
             versions = sorted(
@@ -178,8 +195,17 @@ def check_base(base_dir: Path) -> CheckResult:
                             r.path,
                         )
                     )
-            fold = fold_lineage(lineage, lineage_events, activity, eligible)
+            fold = fold_lineage(
+                lineage, lineage_events, activity, eligible, canonical_founders=founder_lineages
+            )
+            if fold.alias_of is not None:
+                chain_edges[lineage] = fold.alias_of
+                chain_paths[lineage] = same_as_paths.get(lineage, "")
             envelopes.append(_envelope(fold, versions))
+        _check_alias_chains(chain_edges, chain_paths, diags)
+        for r in valid:
+            if r.kind == "same-as" and activity.get(r.id, False) and r.canonical is not None:
+                same_as_targets.setdefault(r.canonical, set()).add(r.lineage)
     diags.sort(key=diag_sort_key)
     return CheckResult(
         diags=diags,
@@ -191,6 +217,8 @@ def check_base(base_dir: Path) -> CheckResult:
         tombstoned_events=frozenset(event_tombstoned),
         structural_count=structural_count,
         structural_claims=structural_claims,
+        founder_lineages=founder_lineages,
+        same_as_targets={k: frozenset(v) for k, v in same_as_targets.items()},
     )
 
 
@@ -360,6 +388,17 @@ def _check_references(
                         record.path,
                     )
                 )
+            if record.kind == "same-as" and target.id != record.lineage:
+                diags.append(
+                    Diag(
+                        "error",
+                        E_SAME_AS,
+                        f"same-as targets {target.id}, not this lineage's founder claim (id =="
+                        f" lineage {record.lineage}) — the dedup targets the duplicate's founder"
+                        " only",
+                        record.path,
+                    )
+                )
             if (
                 record.kind == "verify"
                 and target.kind == "claim"
@@ -461,6 +500,115 @@ def _has_founder(record: EventRecord, by_id: dict[str, EventRecord]) -> bool:
     return founder is not None and founder.kind == "claim"
 
 
+def _check_same_as(
+    valid: list[EventRecord],
+    activity: dict[str, bool],
+    by_id: dict[str, EventRecord],
+    founders: frozenset[str],
+    tombstoned: set[str],
+    diags: list[Diag],
+) -> dict[str, str]:
+    """The `same-as` semantic checks over ACTIVE same-as events only (a
+    REFUTED same-as is ignored — the refute-then-gc escape path must pass
+    check, DESIGN-replay-recheck-same-as.md §4). Per lineage: more than one
+    active same-as warns (W-SAME-AS-DUP, newest by ULID wins) and the
+    NEWEST one's `canonical` is validated — a non-founder, same-lineage or
+    tombstoned resolution is a hard `E-SAME-AS` (fail-closed); a
+    well-formed but merely absent canonical dangles (warning, alias stays
+    inactive until the canonical lineage arrives). Returns the newest
+    active same-as record's path per lineage — the chain check's
+    attribution."""
+    by_lineage: dict[str, list[EventRecord]] = {}
+    for r in valid:
+        if r.kind == "same-as" and activity.get(r.id, False):
+            by_lineage.setdefault(r.lineage, []).append(r)
+    paths: dict[str, str] = {}
+    for lineage, events in sorted(by_lineage.items()):
+        newest = max(events, key=lambda r: r.id)
+        paths[lineage] = newest.path
+        if len(events) > 1:
+            diags.append(
+                Diag(
+                    "warning",
+                    W_SAME_AS_DUP,
+                    f"lineage {lineage} holds {len(events)} active same-as events — the newest"
+                    f" ({newest.id}) wins, the others are inert",
+                    newest.path,
+                )
+            )
+        canonical = newest.canonical
+        if canonical is None:
+            continue
+        if canonical == lineage:
+            diags.append(
+                Diag(
+                    "error",
+                    E_SAME_AS,
+                    f"same-as canonical must point at ANOTHER lineage, got {canonical} (this"
+                    " lineage's own founder) — a lineage cannot alias itself",
+                    newest.path,
+                )
+            )
+        elif canonical in tombstoned:
+            diags.append(
+                Diag(
+                    "error",
+                    E_SAME_AS,
+                    f"same-as canonical {canonical} is TOMBSTONED (deleted.toml) — a collected"
+                    " lineage can never return, so the alias can never activate; refute the"
+                    " same-as event or pick a living canonical lineage",
+                    newest.path,
+                )
+            )
+        elif canonical not in founders:
+            target = by_id.get(canonical)
+            if target is None:
+                diags.append(
+                    Diag(
+                        "warning",
+                        W_DANGLING,
+                        f"same-as canonical {canonical} does not resolve in this base — the alias"
+                        " stays INACTIVE (the lineage folds to its own resolution and is flagged"
+                        " suspect) until the canonical lineage arrives in a later PR",
+                        newest.path,
+                    )
+                )
+            else:
+                diags.append(
+                    Diag(
+                        "error",
+                        E_SAME_AS,
+                        f"same-as canonical {canonical} resolves to a {target.kind} event that is"
+                        " not a founder claim (id == lineage) — point it at the canonical"
+                        " lineage's founder ULID",
+                        newest.path,
+                    )
+                )
+    return paths
+
+
+def _check_alias_chains(
+    chain_edges: dict[str, str], chain_paths: dict[str, str], diags: list[Diag]
+) -> None:
+    """The lineage-level alias chain check (E-SAME-AS-CHAIN), run on the
+    FOLDED state: node = lineage, edge = its active alias's canonical —
+    one hop only. A lineage whose canonical is itself aliased (A→B or
+    mutual A↔B) is rejected; a refute of one side repairs the tree (only
+    active aliases produce edges)."""
+    for lineage, canonical in sorted(chain_edges.items()):
+        if canonical in chain_edges:
+            diags.append(
+                Diag(
+                    "error",
+                    E_SAME_AS_CHAIN,
+                    f"lineage {lineage} aliases {canonical}, which is itself actively aliased —"
+                    " alias chains have ONE hop: point the same-as at the final canonical"
+                    " lineage (or refute one of the same-as events)",
+                    chain_paths.get(lineage) or None,
+                )
+            )
+
+
 def _to_fold_event(record: EventRecord) -> Event:
     return Event(
         id=record.id,
@@ -480,6 +628,7 @@ def _to_fold_event(record: EventRecord) -> Event:
         }
         if record.kind != "verify"
         else None,
+        canonical=record.canonical,
     )
 
 
@@ -491,6 +640,7 @@ def _envelope(fold, versions: list[EventRecord]) -> dict:
         "displayed": fold.displayed,
         "status": apply_precedence(fold.resolution, unknown=True),
         "restored": fold.restored,
+        "alias_of": fold.alias_of,
         "versions": version_states,
         "verification": {
             "status": fold.verification_status,

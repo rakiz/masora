@@ -58,8 +58,10 @@ makes zero change (the §7 zero-change guarantee already covers this).
 
 ## 3. Output contract — version 3, plus the version-4 alias extension
 
-The document below is the **v3 shape** — what producers emit today (§3.0:
-until the v4 producer ships, producers ALWAYS emit v3). Version 4 adds
+The document below is the **v3 shape** — what producers emit for bases
+WITHOUT an active alias (§3.0: the v4 producer shipped with the same-as
+event; a base holding an active alias gets v4, every other base keeps v3).
+Version 4 adds
 exactly the two things listed in §3.0 and changes nothing else; every v3
 rule stands for v4.
 
@@ -171,12 +173,11 @@ Version-conditional emission: the producer emits v4 **ONLY when the base
 contains an active alias**; bases without aliases keep emitting v3
 unchanged, so a v3-only reader never needs the upgrade to stay useful.
 
-Reader/producer coupling: **the READER (cppgraph) may implement v4 support
-immediately against this specification** — the shape above is contractual
-and final — while the **PRODUCER (masora facts) ships v4 only AFTER a
-cppgraph release that reads v4** (Phase 8 Wave 5 is coupled to that reader
-release as a prerequisite, not an afterthought); until then producers
-always emit v3.
+Reader/producer coupling: **the READER (cppgraph) implements v4 against this
+specification** — the shape above is contractual and final — and the
+PRODUCER (masora facts) emits v4 exactly when the base contains an active
+alias; bases without aliases keep emitting v3. The reader understands both
+versions, so no dual-version window remains on either side.
 
 Field semantics (types, nullability, enums) — v3 rows first, then the two
 v4 rows at the bottom:

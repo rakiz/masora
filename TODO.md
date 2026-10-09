@@ -134,10 +134,12 @@ open questions recorded in its §6).
   → DONE 2026-10-08 (commit 6747cab).
 - [x] Wave 4 — `recheck` MCP tool (guided re-verification; refuse on drift
   `E-MCP-DRIFT`; never auto-doubt). → DONE 2026-10-09 (commit 1180413).
-- [ ] Wave 5 — `same-as` dedup event (prerequisite MET 2026-10-09: the
+- [x] Wave 5 — `same-as` dedup event (prerequisite MET 2026-10-09: the
   cppgraph facts-v4 reader is released and verified against the contract;
   index schema bump rides the wave; aliased lineages hidden from search
   with an omitted count, reachable on explicit demand).
+  → DONE 2026-10-09 (owner settled the mode-uniform search hiding the same
+  day).
 
 ### Phase 7: recall hygiene (owner-seeded 2026-10-06)
 

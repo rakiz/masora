@@ -54,7 +54,6 @@ Masora is a git-backed, append-only knowledge base of claims anchored to code an
 
 ## Out of scope
 
-- Duplicate-lineage merging via a `same-as` event: postponed.
 - Embeddings in the index: deferred; FTS5 first, embeddings later if ever.
 - Co-change mining from git history to suggest claims: deferred; not scheduled.
 - Edge and subgraph anchor types: not in v1 — anchors are single symbols, multiple per claim; the opaque anchor shape (`provider`, `identity`, `fingerprint`) keeps a future edge anchor possible without schema surgery.

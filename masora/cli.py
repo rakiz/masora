@@ -27,6 +27,7 @@ from .index import (
     build_index,
     index_db_path,
     index_stale_reason,
+    search_dedup_line,
     search_index_capped,
     search_omitted_line,
     search_result_lines,
@@ -428,7 +429,10 @@ def main(argv: list[str] | None = None) -> int:
         " The default result filter keeps each matching lineage's DISPLAYED version (the newest"
         " for resolution-none lineages); --any-version searches ALL ACTIVE versions instead,"
         " each hit with its own git relation — refuted versions are never searched (the"
-        " history tool owns refuted archaeology). The `*` query enumerates every indexed lineage."
+        " history tool owns refuted archaeology). Lineages aliased by a same-as event"
+        " (duplicates) are hidden from the results — they surface only in the"
+        " 'N more matched, deduplicated' note; masora explain reaches them on demand."
+        " The `*` query enumerates every indexed lineage."
         " Prints W-IDX-STALE when the base or code state moved since the build, or events were written after it.",
     )
     search.add_argument(
@@ -957,9 +961,11 @@ def _run_search(
     db = index_db_path(base_dir, repo)
     try:
         if symbol is not None:
-            hits, total = search_symbol_capped(db, symbol, any_version=any_version)
+            hits, total, hidden_dupes = search_symbol_capped(db, symbol, any_version=any_version)
         else:
-            hits, total = search_index_capped(db, query or "", any_version=any_version)
+            hits, total, hidden_dupes = search_index_capped(
+                db, query or "", any_version=any_version
+            )
     except IndexingError as exc:
         print(f"  {exc.diag.render()}")
         return 2 if exc.diag.code == E_IDX_QUERY else 1
@@ -967,6 +973,8 @@ def _run_search(
     if stale_reason is not None:
         stale = Diag("warning", W_IDX_STALE, f"{stale_reason} — rerun masora index")
         print(f"  {stale.render()}")
+    if hidden_dupes:
+        print(search_dedup_line(hidden_dupes))
     if not hits:
         print("no results")
         return 0

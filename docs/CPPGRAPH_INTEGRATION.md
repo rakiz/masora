@@ -56,7 +56,12 @@ How cppgraph detects Masora: the presence of the `masora` binary on `PATH`
 (e.g. `shutil.which`) is the only detection signal; if it is absent, cppgraph
 makes zero change (the §7 zero-change guarantee already covers this).
 
-## 3. Output contract — version 3
+## 3. Output contract — version 3, plus the version-4 alias extension
+
+The document below is the **v3 shape** — what producers emit today (§3.0:
+until the v4 producer ships, producers ALWAYS emit v3). Version 4 adds
+exactly the two things listed in §3.0 and changes nothing else; every v3
+rule stands for v4.
 
 ```json
 {
@@ -131,11 +136,54 @@ makes zero change (the §7 zero-change guarantee already covers this).
 }
 ```
 
-Field semantics (types, nullability, enums):
+### 3.0 The version-4 extension — same-as / alias (`alias_of`, pointer envelope)
+
+Version 4 is version 3's shape PLUS exactly these two additions, per fact
+object — nothing is removed, no v3 field changes meaning:
+
+1. **`facts[].alias_of`** — string \| null: the CANONICAL LINEAGE ULID when
+   the fact's lineage is actively aliased (an active `same-as` event points
+   the lineage at its canonical twin), `null` on every normal fact. It is a
+   nullable ULID, never a boolean flag.
+2. **The SAME-AS pointer-fact rendering rule** — an aliased lineage injects
+   NO knowledge and NO negative knowledge from its OWN content: it
+   BYPASSES the effective-version fallback entirely (no summary injection
+   from any version of the aliased lineage). The fact is a POINTER ONLY:
+   its `summary` is the envelope `SAME-AS: <summary> — duplicate of
+   lineage <canonical-lineage-ULID>` where `<summary>` is the CANONICAL
+   lineage founder's summary, carried for READABILITY ONLY — never
+   knowledge injection (the ≤ 120-char summary bound applies — a 121-char
+   summary, or any content-bearing payload where the pointer is expected,
+   is a shape violation), `resolution` is `none`, and the canonical
+   lineage's own fact follows if it matches. A pointer fact counts toward
+   the ≤ 2-facts / ≤ 60-token budget like any fact (§6); the reader
+   renders it with the `SAME-AS:` prefix stated above —
+   `masora: SAME-AS: <summary> — duplicate of lineage <ULID> [refuted]` —
+   following §6's `NOT:`-envelope visual conventions, never as advice —
+   and renders NO context label for it (nothing displays; the §6
+   aliased-lineage exception covers it).
+
+Reader rule: **unchanged** — unknown major `contract_version` = reject the
+whole document, render nothing (§7's zero-change guarantee; the
+`mismatch_advisory` exception still applies).
+
+Version-conditional emission: the producer emits v4 **ONLY when the base
+contains an active alias**; bases without aliases keep emitting v3
+unchanged, so a v3-only reader never needs the upgrade to stay useful.
+
+Reader/producer coupling: **the READER (cppgraph) may implement v4 support
+immediately against this specification** — the shape above is contractual
+and final — while the **PRODUCER (masora facts) ships v4 only AFTER a
+cppgraph release that reads v4** (Phase 8 Wave 5 is coupled to that reader
+release as a prerequisite, not an afterthought); until then producers
+always emit v3.
+
+Field semantics (types, nullability, enums) — v3 rows first, then the two
+v4 rows at the bottom:
 
 | Field | Type | Meaning |
 |---|---|---|
-| `contract_version` | integer | `3`; §3's shape IS version 3's shape — any field addition or change lands as a new major `contract_version`, and producers never enrich a shipped shape in place; a major-version change means an incompatible shape — cppgraph rejects unknown major versions and renders nothing; checked as a strict integer: a JSON boolean is invalid even where the language conflates bool and int (e.g. Python `True == 1`) |
+| `contract_version` | integer | `3` (or `4`, §3.0); §3's shape IS version 3's shape — any field addition or change lands as a new major `contract_version`, and producers never enrich a shipped shape in place; a major-version change means an incompatible shape — cppgraph rejects unknown major versions and renders nothing; checked as a strict integer: a JSON boolean is invalid even where the language conflates bool and int (e.g. Python `True == 1`) |
 | `repo_head` | string \| null | code repo HEAD the statuses were resolved against, or `null` (not a git checkout) |
 | `graph_commit` | string \| null | cppgraph-indexed commit that served the code fingerprints, or `null` (no usable graph store) |
 | `stale_warning` | bool \| null | `true` when the base or code state moved since the index was built, OR events were written after it (filesystem freshness — an uncommitted note moves no git HEAD; the build moment is compared against the base tree's newest event-file mtime with a ~2 s tolerance); `false` current; `null` when not comparable |
@@ -158,11 +206,20 @@ Field semantics (types, nullability, enums):
 | `facts[].established_commit` | string \| null | the displayed version's establishing commit, SHORT (12 hex chars) — presentation-only: a pointer for the rendered context, never an input to any comparison (cppgraph cannot derive ancestry from it, by design); `null` when no version displays (`resolution: "none"`) or the displayed version is unstamped (no recorded commit); present even when context is unprovable (`established_relation` is null) |
 | `facts[].off_version` | bool | `true` when the shown version is the no-match fallback whose anchors are definitively absent here (`not_found`) AND provably `out_of_line` — the claim is not applicable to THIS checkout; never silently read as current |
 | `facts[].context_ordering` | string | `exact` \| `degraded` — `degraded` means some version's git context was unprovable and, if it became provable, what displays, the shadow decision or the restored decision could change; the served selection stays readable but its context is incomplete. Per LINEAGE (it qualifies the selection, not one version) |
+| `facts[].alias_of` *(v4 only)* | string \| null | the canonical LINEAGE ULID when the fact's lineage is actively aliased (an active `same-as` event, §3.0), `null` on every normal fact — a nullable ULID, never a boolean flag; on a pointer fact it NAMES the canonical lineage (the pointer itself carries no knowledge). Required in v4 (absent = shape violation); MUST NOT be read in v3 documents (v3 facts carry no such field) |
+| `facts[].summary` *(v4 pointer fact)* | string | when `alias_of` is non-null, the summary is the envelope `SAME-AS: <summary> — duplicate of lineage <canonical-lineage-ULID>` with the CANONICAL lineage founder's summary (readability only, §3.0) — ≤ 120 chars, NO knowledge, NO negative knowledge; the effective-version fallback is bypassed entirely (no summary injection from any version of the aliased lineage); counts inside the ≤ 2-facts / ≤ 60-token budget (§6); a 121-char summary or any content-bearing payload in a pointer fact is a shape violation (§7 fail-closed) |
 
 The v3 shape is version 2's shape PLUS the three multi-symbol rendering
 fields (`anchor_leaf`, the two counters, `presence_hint`) — nothing was
 removed; the v2 fields are required in v3 (a fact missing one is a shape
 violation, §7 fail-closed), and so are the v3 fields on the document.
+
+The same rule pins **version 4**: v4 is version 3's shape PLUS exactly the
+`facts[].alias_of` field and the SAME-AS pointer-fact rule (§3.0) — nothing
+was removed, every v3 field is required in v4, and a v4 document violates
+the shape iff a v3 document would plus the v4 additions. The producer emits
+v4 ONLY when the base contains an active alias (§3.0); the reader rule is
+UNCHANGED: unknown major = reject the whole document, render nothing.
 
 ## Beta release note — contract version 2 only, no dual-version window
 
@@ -276,7 +333,11 @@ command handles it.
   establishment to qualify; the `NOT:` envelope already carries the
   negative knowledge. (`off_version` is always false and `degraded` cannot
   fire on a `none` lineage, so such a fact carries no context label at
-  all.)
+  all.) A second, v4-only exception: an ALIASED lineage's fact
+  (`alias_of` non-null, §3.0) has `resolution: "none"` yet is NOT the
+  refuted-knowledge case — it renders the `SAME-AS:` pointer envelope
+  (following the `NOT:`-envelope visual conventions) instead of the
+  `NOT:` envelope, and likewise renders NO context label.
 
   When none fires (`in_line` + `exact` + `off_version: false` — the common
   case on merge-commit repos), no context label renders and the fact's token
@@ -476,3 +537,4 @@ verify it (a behavior or a test shape). An unchecked item is missing work.
 | 11 | The presence hint: when Masora is present and ZERO facts rendered for the response, exactly one capability line renders (§6 wording), at most once per response, never as knowledge or advice | A test asserting the hint renders once on a zero-fact response (masora present, flag on); a test per absent-mode (no binary, flag off, base unresolvable) asserting NO hint renders |
 | 12 | The build writes `symbol_format` into the store meta (the symbol identity format is versioned like the schema — see the identity section above) | A freshly built store's meta carries the `symbol_format` row; a format change and its `symbol_format` bump land in the same commit |
 | 13 | The v3 surface: `contract_version` emitted as strict integer `3`; the counters (`lineages_examined` / `lineages_matched`) present on the document and `lineages_matched == len(facts)`; `presence_hint` carried (non-null exactly when zero facts AND zero examined); per-fact `anchor_leaf` present, non-null only with `--symbol` passed, rendered as the `— <anchor_leaf>` suffix on multi-symbol responses (§6); the zero-fact rendering differentiated (hint verbatim at 0 examined, the derived no-tools staleness line above 0); the hint/leaf tokens inside the ≤ 2-facts / ≤ 60-token envelope | A parser test pinning `contract_version == 3` (bool rejected); a document test asserting both counters and `presence_hint is null` on a fact-bearing response, the exact hint string on an empty base, the derived line (no tool names) on a filtered no-match query; an `anchor_leaf` test per derivation case (`#` + hash, no `#`, trailing dot, first-of-several in call order, null without `--symbol`); a budget test with leaf suffixes and a hint inside 60 tokens |
+| 14 | The v4 surface (§3.0): `contract_version` emitted as strict integer `4` (bool rejected); per-fact `alias_of` REQUIRED in v4, typed string \| null (a non-string non-null `alias_of`, or an absent one, rejects the WHOLE document); a pointer fact (`alias_of` non-null) carries `resolution: "none"` and the fixed `duplicate of <ULID>` summary — a 121-char summary or a content-bearing payload (statement/anchors where the pointer is expected) is a shape violation rejecting the whole document; an unknown `alias_of` VALUE (a ULID matching no lineage) is inert to the parser — the document is accepted and renders the pointer verbatim, never guessed; unknown major still rejected | Table-driven parser tests mirroring rows 5/13: a bool `contract_version: 4` (rejected); a v4 fact missing `alias_of` (whole-document rejection); a non-string non-null `alias_of` (rejected); a pointer fact with a 121-char summary (rejected); a pointer fact whose payload carries knowledge content (rejected); a pointer fact whose `resolution` is any value other than `none` (shape violation, rejected); a v3 document (major < 4) whose facts carry an `alias_of` field (rejected / not read); a pointer fact with an unknown ULID value (inert, renders verbatim); a v4 document asserting the pointer renders the `SAME-AS:` envelope with the CANONICAL founder's summary and the canonical fact renders from the canonical lineage, not the alias |

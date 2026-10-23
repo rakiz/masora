@@ -531,3 +531,61 @@ verify it (a behavior or a test shape). An unchecked item is missing work.
 | 12 | The build writes `symbol_format` into the store meta (the symbol identity format is versioned like the schema — see the identity section above) | A freshly built store's meta carries the `symbol_format` row; a format change and its `symbol_format` bump land in the same commit |
 | 13 | The v3 surface: `contract_version` emitted as strict integer `3`; the counters (`lineages_examined` / `lineages_matched`) present on the document and `lineages_matched == len(facts)`; `presence_hint` carried (non-null exactly when zero facts AND zero examined); per-fact `anchor_leaf` present, non-null only with `--symbol` passed, rendered as the `— <anchor_leaf>` suffix on multi-symbol responses (§6); the zero-fact rendering differentiated (hint verbatim at 0 examined, the derived no-tools staleness line above 0); the hint/leaf tokens inside the ≤ 2-facts / ≤ 60-token envelope | A parser test pinning `contract_version == 3` (bool rejected); a document test asserting both counters and `presence_hint is null` on a fact-bearing response, the exact hint string on an empty base, the derived line (no tool names) on a filtered no-match query; an `anchor_leaf` test per derivation case (`#` + hash, no `#`, trailing dot, first-of-several in call order, null without `--symbol`); a budget test with leaf suffixes and a hint inside 60 tokens |
 | 14 | The v4 surface (§3.0): `contract_version` emitted as strict integer `4` (bool rejected); per-fact `alias_of` REQUIRED in v4, typed string \| null (a non-string non-null `alias_of`, or an absent one, rejects the WHOLE document); a pointer fact (`alias_of` non-null) carries `resolution: "none"` and the fixed `duplicate of <ULID>` summary — a 121-char summary or a content-bearing payload (statement/anchors where the pointer is expected) is a shape violation rejecting the whole document; an unknown `alias_of` VALUE (a ULID matching no lineage) is inert to the parser — the document is accepted and renders the pointer verbatim, never guessed; unknown major still rejected | Table-driven parser tests mirroring rows 5/13: a bool `contract_version: 4` (rejected); a v4 fact missing `alias_of` (whole-document rejection); a non-string non-null `alias_of` (rejected); a pointer fact with a 121-char summary (rejected); a pointer fact whose payload carries knowledge content (rejected); a pointer fact whose `resolution` is any value other than `none` (shape violation, rejected); a v3 document (major < 4) whose facts carry an `alias_of` field (rejected / not read); a pointer fact with an unknown ULID value (inert, renders verbatim); a v4 document asserting the pointer renders the `SAME-AS:` envelope with the CANONICAL founder's summary and the canonical fact renders from the canonical lineage, not the alias |
+
+## 10. What Masora requires from cppgraph — the provider obligations
+
+What cppgraph MUST supply so Masora keeps working against it — both
+directions of the integration, stated once, from the consumer side. Each
+requirement names what Masora does with it. Nothing here obligates cppgraph
+to change its internals: the store layout it already has IS the contract,
+as long as the version gates below hold.
+
+### 10a. The graph store Masora reads (`<repo>/.cppgraph/*.graph.db`)
+
+Masora opens the store read-only and reads it directly (SQLite). This is a
+DECLARED hard coupling, not an accident: cppgraph must provide, and keep
+gated, exactly this.
+
+1. **A monotone integer `schema_version` meta row.** Any change to the
+   tables Masora reads bumps it in the same release. Masora gates on it
+   (learned constant, currently 5) and refuses other values with a
+   fail-closed `unknown` on code anchors — never a guess. An unversioned
+   schema change is a cppgraph bug, by the same governance rule as
+   `symbol_format`.
+2. **Stable table shapes for `files`, `symbols`, `edges`, `meta`** — or a
+   `schema_version` bump in the same change. Masora reads: symbol identity
+   strings and their definition coordinates (`files`/`symbols`), the edge
+   set for fingerprints (`edges`), and provenance (`meta`).
+3. **`symbol_format` meta row, monotone, bumped with any change to the
+   symbol identity string shape** (see the identity section above).
+   Masora embeds those strings in event files that persist for years and
+   matches them verbatim; a silent format drift corrupts every future
+   anchor match while old reads still succeed — the bump is the tripwire.
+4. **Verbatim-stable symbol strings across rebuilds.** Re-indexing the
+   same commit must reproduce identical `symbols.symbol` values (up to
+   upstream scip-clang behavior; any change is a `symbol_format` bump).
+5. **Provenance rows in `meta`:** the recorded project root and the
+   indexed commit. Masora uses them to refuse injection for the wrong
+   checkout and to compute the freshness stamp exposed as `graph_commit`
+   in the facts contract (§3).
+6. **Rebuild-level declaration per release** (`versions.json`): when a
+   release changes what the store carries, Masora needs the declared
+   rebuild level (none / store / reindex) to schedule its own
+   re-verification of anchored claims. This document must be told before
+   a release lands, not after.
+
+### 10b. The `masora facts` spawn side
+
+7. **The JSON contract of §3 is the only surface; shape changes land as a
+   new major `contract_version`, never in place** (§3, §7).
+8. **The subprocess behavior of §5 holds** — read-only, 2 s-budget-safe,
+   never blocking on network.
+9. **Contract friction is reported back to this repo** (§8 item 6): a
+   rendering or budget rule that hurts is negotiated here, never worked
+   around silently on the cppgraph side.
+
+If any of 1–6 cannot hold for a planned change, the obligation is to
+record the break in THIS document first (an amendment naming the new
+version and the migration), so Masora can ship its gate update in the
+same window. The fallback is not silence: it is every code anchor of
+every Masora base degrading to `unknown`.

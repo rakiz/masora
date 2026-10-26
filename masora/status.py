@@ -25,7 +25,7 @@ from urllib.parse import quote
 from . import config
 from .facts import CONTRACT_VERSION
 from .index import SCHEMA_VERSION, _stored_meta, index_dir_for, index_stale_reason
-from .schema import SUPPORTED_FORMAT_VERSION
+from .schema import SUPPORTED_FORMAT_VERSIONS
 from .sync import git_env, run_git
 from .write import base_dir_for_name
 
@@ -68,7 +68,7 @@ def run(force: bool = False, fetcher: Callable[[], dict | None] | None = None) -
 def _print_tool() -> None:
     print("tool:")
     print(f"  version: {installed_version()}")
-    print(f"  format_version: {SUPPORTED_FORMAT_VERSION}")
+    print(f"  format_version: {', '.join(map(str, sorted(SUPPORTED_FORMAT_VERSIONS)))}")
     print(f"  facts contract_version: {CONTRACT_VERSION} (4 when the base holds an active alias)")
     print(f"  index schema_version: {SCHEMA_VERSION}")
 

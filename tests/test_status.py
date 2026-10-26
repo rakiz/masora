@@ -60,7 +60,7 @@ def test_status_prints_tool_versions_and_exits_zero(masora_home, capsys):
     assert code == 0
     out = capsys.readouterr().out
     assert "masora status" in out
-    assert "format_version: 1" in out
+    assert "format_version: 1, 2" in out
     assert "facts contract_version: 3 (4 when the base holds an active alias)" in out
     assert "index schema_version: 8" in out
     assert "update check unavailable (offline)" in out

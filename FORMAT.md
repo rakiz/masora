@@ -88,7 +88,7 @@ References between events are always **ULIDs**, never file paths.
 
 | Field | Type | Notes |
 |---|---|---|
-| `format_version` | integer | mandatory on every event file; tools reject unsupported MAJOR versions |
+| `format_version` | integer | mandatory on every event file; tools reject unsupported MAJOR versions. Per-file version (§4 `layer`): a layer-1 file carries `1`, a layer-2 file carries `2` — a base may mix both |
 | `id` | ULID | = filename ULID |
 | `lineage` | ULID | stable across all versions and events of a lineage |
 | `kind` | enum | `claim` \| `verify` \| `doubt` \| `undoubt` \| `refute` \| `unrefute` \| `same-as` |
@@ -105,7 +105,7 @@ References between events are always **ULIDs**, never file paths.
 | `evidence` | list | pointers proving a statement (graph query, file range, test name, URL); mandatory and non-empty on `.verify` (for a structural target it includes the replay line on match, or the `proof not replayed` qualifier when the provider is unavailable or the tool is unsupported — see §5.2); optional on `.doubt`/`.undoubt`/`.refute`/`.unrefute`/`.same-as`; on `.claim` allowed only when `layer: 2` (the backfill fix-reference carrier — docs/FORMAT_AMENDMENT_LAYER2.md §6); v1 accepts free strings, a structured locator form (`{kind, ref, digest?, range?}`) is reserved for later — the writer normalizes, never the agent's raw prose alone |
 | `anchors` | list | `{provider, identity, fingerprint, snapshot?}`; `snapshot` is provider-typed (code: `{edges, neighbours}`) |
 | `snapshots` | mapping | `.verify` only — this event's own suspect snapshot keyed by anchor identity, same per-anchor value shape as the claim's anchor snapshots |
-| `layer` | integer, optional, claim-only | `1` \| `2`; absent ≡ `1`. `2` marks an event/cause entry — a failure-signature knowledge record (docs/FORMAT_AMENDMENT_LAYER2.md) — and REQUIRES the layer-2 provenance block (`origin`, `entry_kind`, `task_id`, `revision`, `error_class`, all mandatory together iff `layer: 2`). Query/injection metadata only: no semantics in the fold, the anchors or lineage identity; a v2+ claim version of a layer-2 lineage repeats the layer-2 fields (per-version content, like every claim field) |
+| `layer` | integer, optional, claim-only | `1` \| `2`; absent ≡ `1`. `2` marks an event/cause entry — a failure-signature knowledge record (docs/FORMAT_AMENDMENT_LAYER2.md) — and REQUIRES the layer-2 provenance block (`origin`, `entry_kind`, `task_id`, `revision`, `error_class`, all mandatory together iff `layer: 2`). Query/injection metadata only: no semantics in the fold, the anchors or lineage identity; a v2+ claim version of a layer-2 lineage repeats the layer-2 fields (per-version content, like every claim field). A `layer: 2` file carries `format_version: 2` (per-file version — the bump is how an old install refuses the file with the one clean unsupported-version refusal instead of field-by-field noise; docs/FORMAT_AMENDMENT_LAYER2.md §2.1) |
 | `origin` | string, claim-only, conditional | Mandatory iff `layer: 2`; forbidden otherwise. Non-empty single-line quoted string; the writer-asserted identifier of the knowledge's producing pipeline — first value `redwood-bf-triage`. Lives ALONGSIDE `source`/`name`/`effort`, never instead: a layer-2 claim still carries the full unified provenance, and "never forge `source: human`" plus the declarative-provenance trust path are unchanged |
 | `entry_kind` | enum, claim-only, conditional | Mandatory iff `layer: 2`; forbidden otherwise. `mechanism` \| `known_issue` \| `reprocase`. Named `entry_kind` (not `kind`): `kind` is the event kind and stays untouched |
 | `task_id` | string, claim-only, conditional | Mandatory iff `layer: 2`; forbidden otherwise. Non-empty quoted single-line string; the investigation/task identifier the entry came from. Part of the keyed read-back key |
@@ -214,7 +214,7 @@ style throughout (see §4 "YAML canonicalization" and "Fields per kind").
 ### 5.1 `.claim` (every version, v1 and vN)
 
 ```yaml
-format_version: 1
+format_version: 2               # layer-2 entries carry 2; layer-1 claims carry 1
 id: "01JA4QX…"                 # version ULID = filename
 lineage: "01J8Z3K…"
 kind: claim
@@ -296,10 +296,22 @@ the full marking or none of it, so a query-time filter can trust the marking;
 an event/cause entry is never a replayable graph fact — the structural
 machinery stays layer-1 only), while `layer: 2` + `unanchored: true` is
 ALLOWED (redwood invents no anchors; the ordinary `unanchored` rules apply,
-surfaced as `W-LAYER2-UNANCHORED`).
+surfaced as `W-LAYER2-UNANCHORED`). The layer-2 marking is version-coupled
+(per-file version, docs/FORMAT_AMENDMENT_LAYER2.md §2.1): a `layer: 2` claim
+carries `format_version: 2`, and `format_version: 2` is valid ONLY on a claim
+carrying `layer: 2` with the full block — a base may mix v1 and v2 files, and
+nothing else about version 1 changes.
 
 ### Layer-2 entries — semantics beyond the fields
 
+- **Per-file versioning** (docs/FORMAT_AMENDMENT_LAYER2.md §2.1): a layer-2
+  event file carries `format_version: 2`, a layer-1 file carries `1` — a base
+  may mix both, nothing else about version 1 changes, and no existing data
+  migrates. The bump is the announcement: an old masora install (supporting
+  major 1 only) refuses a v2 file at the version gate with the clean
+  `E-VERSION` refusal (`unsupported format_version 2 (supported majors: [1])`)
+  instead of `E-SCHEMA: unknown field …` per layer-2 field. Reading layer-2
+  entries therefore REQUIRES an up-to-date masora.
 - **The fold is untouched.** A layer-2 entry is an ordinary lineage: same
   append-only event files, same verify/refute/doubt lifecycle, same claim-
   version model, same `same-as` dedup — layer-2 lineages fold, anchor, dedup
@@ -500,8 +512,12 @@ refuses up front with `E-NOT-A-BASE` and nothing below runs.
    filename kind equals frontmatter `kind`.
 2. Frontmatter validates against the per-kind schemas above (including "Fields
    per kind"), including all cross-field rules.
-3. `format_version` must equal a supported integer version (currently `1`); a
-   tool rejects files whose major version it does not support.
+3. `format_version` must equal a supported integer version
+   (`1` for layer-1 files, `2` for layer-2 files — per-file version, a base
+   may mix both); a tool rejects files whose major version it does not
+   support with the one clean unsupported-version refusal (`E-VERSION` names
+   the seen version and the supported majors) — an old install reading a
+   layer-2 file fails there, never with field-by-field unknown-field noise.
 4. YAML canonicalization rules of §4 hold: block-style only; no duplicate keys,
    aliases/merge keys, custom tags or unknown fields; every identity, hash, SHA
    and ULID value is a quoted string.

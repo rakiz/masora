@@ -421,12 +421,16 @@ def _tool_note(args: dict) -> str:
         data.update(layer2_args)
         # `layer: 2` is implied when the full provenance block is given — the
         # schema's all-or-nothing rule refuses any partial marking (a missing
-        # block field surfaces as E-LAYER2-SCHEMA at the post-check).
+        # block field surfaces as E-LAYER2-SCHEMA at the post-check). A v2
+        # file carries format_version 2 (docs/FORMAT_AMENDMENT_LAYER2.md
+        # §2.1): the version bump is how an old install refuses the file
+        # cleanly instead of field-by-field noise.
         if all(
             name in layer2_args
             for name in ("origin", "entry_kind", "task_id", "revision", "error_class")
         ):
             data["layer"] = 2
+            data["format_version"] = schema.LAYER2_FORMAT_VERSION
 
     # M3: ONE shared full-base pass — the pre-check the write reuses; the
     # post-check validates the touched lineage + the global invariants.

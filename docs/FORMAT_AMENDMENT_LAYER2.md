@@ -51,8 +51,9 @@ Settled context (maintainer-confirmed):
 
 Added to the shared-field table, claim-only, additive-optional; absence of
 `layer` on any claim means layer 1, and every pre-existing event file stays
-valid unchanged (`format_version` stays 1; §12.16(p) migration ruling: no
-in-place data migration, indexes rebuild freely):
+valid unchanged (layer-1 files keep `format_version: 1`; layer-2 files carry
+`format_version: 2` — §2.1 below; §12.16(p) migration ruling: no in-place
+data migration, indexes rebuild freely):
 
 | Field | Type | Notes |
 |---|---|---|
@@ -74,6 +75,34 @@ format deliberately has no timestamp field that could contradict the ULID
 (MASORA_DESIGN.md §6.1); a human-readable `created_at` is derived for display.
 Redwood's "tokens spent" maps onto the existing `cost_tokens` (economics
 only, read against `name`), unchanged.
+
+### Per-file format versioning (§2.1 — maintainer ruling 2026-10)
+
+**A layer-2 event file carries `format_version: 2`; a layer-1 file carries
+`format_version: 1`** — a PER-FILE version, exactly like the cppgraph facts
+contract's conditional v3/v4 emission pattern: a base may mix v1 and v2 files,
+nothing else about version 1 changes, and no existing data migrates.
+
+Motivation: the base is SHARED — multiple masora installations on colleagues'
+machines read it. With layer-2 files still announcing `format_version: 1`, an
+old install rejected them with `E-SCHEMA: unknown field …` per layer-2 field
+— noise. The version bump is the announcement instead: the schema layer
+accepts majors `{1, 2}` (`SUPPORTED_FORMAT_VERSIONS`), a v2 file MUST carry
+`layer: 2` with the complete mandatory block (so a v2 file is by construction
+a layer-2 claim — the version gates it claim-only), a v1 file MUST NOT carry
+any layer-2 field (the all-or-nothing rejection applies), and an OLD install
+(supporting major 1 only) refuses a v2 file at the version gate with the one
+clean `E-VERSION` refusal it already emits:
+
+```
+unsupported format_version 2 (supported majors: [1])
+```
+
+—the message names the seen value and the supported major, so the reader is
+told exactly what to do: upgrade masora. Reading layer-2 entries therefore
+REQUIRES an up-to-date masora; a v2 file's layer-2 fields are validated per
+the committed rules (enums, single-line strings, claim-only, structural
+rejection, evidence allowed as the backfill carrier).
 
 ### Fields per kind — claim row updated
 
@@ -99,6 +128,9 @@ FORBIDDEN (present, even as `null` → rejected).
   unchanged, surfaced as `W-LAYER2-UNANCHORED`).
 - `reprocase` present without `layer: 2` is rejected (same
   either-fully-marked rule).
+- **Version coupling** (§2.1): `layer: 2` on a `format_version: 1` file is
+  rejected, and `format_version: 2` on a file that is not a claim carrying
+  `layer: 2` with the full block is rejected — both `E-LAYER2-SCHEMA`.
 
 ## 3. Semantic mapping (redwood shape → FORMAT vocabulary)
 
@@ -219,6 +251,10 @@ FORBIDDEN (present, even as `null` → rejected).
    replayable-proof variant stays deferred.
 7. **Backfill** → documented use case via the ordinary write path and the
    free-string `evidence` field (§6).
+8. **Layer-2 files announce themselves via a format version bump** → per-file
+   versioning: layer-2 ⇒ `format_version: 2`, layer-1 ⇒ `format_version: 1`,
+   mixed bases allowed, old readers get the clean unsupported-version refusal
+   (§2.1).
 
 ## 8. Diagnostics codes
 
@@ -228,7 +264,7 @@ two-way sync):
 
 | Code | Meaning |
 |---|---|
-| `E-LAYER2-SCHEMA` *check* | The layer-2 marking is incomplete or ill-formed: `layer: 2` without a mandatory `origin`/`entry_kind`/`task_id`/`revision`/`error_class`, any layer-2 field present on a claim without `layer: 2` (either the full marking or none of it), any layer-2 field on a non-claim kind, `layer` outside 1/2, `entry_kind` outside the enum, or an empty/multi-line value where a non-empty single-line string is required. |
+| `E-LAYER2-SCHEMA` *check* | The layer-2 marking is incomplete or ill-formed: `layer: 2` without a mandatory `origin`/`entry_kind`/`task_id`/`revision`/`error_class`, any layer-2 field present on a claim without `layer: 2` (either the full marking or none of it), any layer-2 field on a non-claim kind, `layer: 2` on a `format_version: 1` file, `format_version: 2` on a file that is not a full layer-2 claim (§2.1), `layer` outside 1/2, `entry_kind` outside the enum, or an empty/multi-line value where a non-empty single-line string is required. |
 | `E-LAYER2-STRUCTURAL` *check* | `layer: 2` together with `class: structural` (an event/cause entry is never a replayable graph fact). |
 | `W-LAYER2-UNANCHORED` *check* | A layer-2 claim is written `unanchored` — permitted (redwood invents no anchors; the `unanchored` flag is the validity signal) but surfaced: the entry cannot participate in code→problem navigation until a later version anchors it. |
 | `E-KEYED-LAYER` *search/mcp* | A keyed layer-2 lookup passed a malformed filter: an unknown filter field, or an empty/non-string value (`E-LAYER2-CONFIDENCE` was never implemented — its field was removed before adoption). |

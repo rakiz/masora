@@ -14,6 +14,7 @@ from helpers import (
     ULID_L1,
     ULID_L2,
     make_claim,
+    make_doubt,
     make_verify,
     write_event,
 )
@@ -25,6 +26,7 @@ from masora.diagnostics import (
     E_KEYED_LAYER,
     E_LAYER2_SCHEMA,
     E_LAYER2_STRUCTURAL,
+    E_VERSION,
     W_LAYER2_UNANCHORED,
     CheckFailure,
 )
@@ -35,7 +37,7 @@ from masora.index import (
     search_index_capped,
     search_layer2_capped,
 )
-from masora.schema import validate_event
+from masora.schema import LAYER2_FORMAT_VERSION, validate_event
 
 BLOCK = {
     "origin": "redwood-bf-triage",
@@ -52,6 +54,7 @@ VERIFY_REL = "2026-09/x/01J8Z3K0000000000000000009.verify.md"
 
 def layer2_claim(uid: str, **overrides) -> dict:
     kwargs = {
+        "format_version": LAYER2_FORMAT_VERSION,
         "layer": 2,
         "summary": "Resume token leaks on shard key change",
         "statement": "Mechanism: … Remedy: …",
@@ -93,7 +96,7 @@ def test_valid_layer2_unanchored_claim():
 
 
 def test_valid_layer2_anchored_claim():
-    data = make_claim(ULID_L1, layer=2, **BLOCK)
+    data = make_claim(ULID_L1, format_version=LAYER2_FORMAT_VERSION, layer=2, **BLOCK)
     record = validate(data, "claim")
     assert record.layer == 2
 
@@ -147,7 +150,9 @@ def test_block_field_shape_rejected(field, value):
 
 
 def test_layer2_structural_rejected():
-    data = make_claim(ULID_L1, layer=2, **BLOCK, **{"class": "structural"})
+    data = make_claim(
+        ULID_L1, format_version=LAYER2_FORMAT_VERSION, layer=2, **BLOCK, **{"class": "structural"}
+    )
     expect_error(data, "claim", E_LAYER2_STRUCTURAL)
 
 
@@ -186,7 +191,7 @@ def test_layer2_values_must_be_quoted():
     text = "\n".join(
         [
             "---",
-            "format_version: 1",
+            "format_version: 2",
             f'id: "{ULID_L1}"',
             f'lineage: "{ULID_L1}"',
             "kind: claim",
@@ -214,6 +219,74 @@ def test_layer2_values_must_be_quoted():
     assert "origin" in exc.value.diag.message
 
 
+# --- Per-file format versioning (docs/FORMAT_AMENDMENT_LAYER2.md §2.1) ----
+
+
+def test_layer2_claim_carries_version_2():
+    data = layer2_claim(ULID_L1)
+    assert data["format_version"] == LAYER2_FORMAT_VERSION == 2
+    record = validate(data, "claim")
+    assert record.layer == 2
+
+
+def test_layer2_with_version_1_rejected():
+    """A layer-2 entry written with format_version 1 is rejected — the
+    version bump is how an old install refuses the file cleanly."""
+    data = layer2_claim(ULID_L1, format_version=1)
+    expect_error(data, "claim", E_LAYER2_SCHEMA)
+
+
+def test_layer1_claim_with_version_2_rejected():
+    """format_version 2 MUST carry layer: 2 with the full block — a plain
+    layer-1 claim stays at version 1."""
+    data = make_claim(ULID_L1, format_version=2)
+    expect_error(data, "claim", E_LAYER2_SCHEMA)
+
+
+def test_layer1_marking_fields_with_version_2_rejected():
+    data = make_claim(ULID_L1, format_version=2, layer=1)
+    expect_error(data, "claim", E_LAYER2_SCHEMA)
+    data = layer2_claim(ULID_L1, format_version=2)
+    data.pop("error_class")  # v2 but an incomplete block
+    expect_error(data, "claim", E_LAYER2_SCHEMA)
+
+
+def test_version_2_non_claim_rejected():
+    data = make_doubt(
+        "01J8Z3K0000000000000000009", ULID_L1, ULID_L1, format_version=LAYER2_FORMAT_VERSION
+    )
+    expect_error(data, "doubt", E_LAYER2_SCHEMA)
+
+
+def test_mixed_base_v1_and_v2_indexes_and_searches(base, repo, home):
+    """A base may mix v1 (layer-1) and v2 (layer-2) files — nothing else about
+    version 1 changes: both index and search correctly."""
+    write_event(base, L2_REL, make_claim(ULID_L2, summary="A plain layer-1 claim"))
+    write_event(base, CLAIM_REL, layer2_claim(ULID_L1))
+    result = check_base(base)
+    assert result.errors == []
+    indexed = build_index(base, repo)
+    assert indexed.errors == []
+    hits, total, _ = search_layer2_capped(indexed.db_path, {})
+    assert [h.lineage for h in hits] == [ULID_L1] and total == 1
+    hits, _, _ = search_index_capped(indexed.db_path, "*")
+    assert {h.lineage for h in hits} == {ULID_L1, ULID_L2}
+
+
+def test_old_reader_rejects_v2_file_cleanly(monkeypatch):
+    """An old masora (supporting only major 1) refuses a v2 layer-2 file via
+    the existing unsupported-version path — one clean E-VERSION naming the
+    seen version, never field-by-field unknown-field noise."""
+    import masora.schema as schema_mod
+
+    monkeypatch.setattr(schema_mod, "SUPPORTED_FORMAT_VERSIONS", frozenset({1}))
+    with pytest.raises(CheckFailure) as exc:
+        schema_mod.validate_event(layer2_claim(ULID_L1), "claim", "test.md")
+    assert exc.value.diag.code == E_VERSION
+    assert "unsupported format_version 2" in exc.value.diag.message
+    assert "supported majors: [1]" in exc.value.diag.message
+
+
 # --- Checker: folding like layer 1 + unanchored warning --------------------
 
 
@@ -235,6 +308,7 @@ def test_layer2_lineage_folds_like_layer1(base):
         CLAIM_REL,
         make_claim(
             uid,
+            format_version=LAYER2_FORMAT_VERSION,
             layer=2,
             **BLOCK,
         ),

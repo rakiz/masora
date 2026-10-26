@@ -33,7 +33,14 @@ WRITABLE_SOURCE_VALUES = frozenset({"human", "llm"})
 EFFORT_VALUES = frozenset({"low", "medium", "high"})
 PROVIDER_VALUES = frozenset({"code"})
 EXPECT_OPS = frozenset({"set-equality", "count", "superset"})
+# Per-file format versioning (FORMAT.md §7.3): layer-1 files carry version 1,
+# layer-2 files (docs/FORMAT_AMENDMENT_LAYER2.md §2.1) carry version 2 — the
+# bump is how an OLD install refuses a layer-2 file with the one clean
+# E-VERSION refusal instead of field-by-field unknown-field noise. A base may
+# mix v1 and v2 files; nothing else about version 1 changes.
 SUPPORTED_FORMAT_VERSION = 1
+LAYER2_FORMAT_VERSION = 2
+SUPPORTED_FORMAT_VERSIONS = frozenset({SUPPORTED_FORMAT_VERSION, LAYER2_FORMAT_VERSION})
 
 # Layer-2 marking (docs/FORMAT_AMENDMENT_LAYER2.md): claim-only, additive-
 # optional, all-or-nothing — `layer: 2` requires the full provenance block,
@@ -258,6 +265,19 @@ def validate_event(data: dict, kind: str, path: str) -> EventRecord:
                 path,
             )
         )
+    # Per-file format versioning (docs/FORMAT_AMENDMENT_LAYER2.md §2.1):
+    # version 2 announces a layer-2 event/cause entry — claim-only, like the
+    # layer-2 marking itself.
+    if data["format_version"] == LAYER2_FORMAT_VERSION and frontmatter_kind != "claim":
+        raise CheckFailure(
+            Diag(
+                "error",
+                E_LAYER2_SCHEMA,
+                f"format_version {LAYER2_FORMAT_VERSION} marks a layer-2 event/cause entry"
+                f" (claim-only, present on kind {frontmatter_kind!r})",
+                path,
+            )
+        )
     for key in data:
         if key in LAYER2_ALL_FIELDS or key == "layer":
             if kind != "claim":
@@ -323,12 +343,13 @@ def _check_version(data: dict, path: str) -> None:
                 path,
             )
         )
-    if version != SUPPORTED_FORMAT_VERSION:
+    if version not in SUPPORTED_FORMAT_VERSIONS:
         raise CheckFailure(
             Diag(
                 "error",
                 E_VERSION,
-                f"unsupported format_version {version} (supported major: {SUPPORTED_FORMAT_VERSION})",
+                f"unsupported format_version {version}"
+                f" (supported majors: {sorted(SUPPORTED_FORMAT_VERSIONS)})",
                 path,
             )
         )
@@ -407,7 +428,7 @@ def _validate_claim(data: dict, event_id: str, lineage: str, path: str) -> Event
             )
         )
 
-    layer, layer2_fields = _validate_layer2(data, claim_class, path)
+    layer, layer2_fields = _validate_layer2(data, claim_class, data["format_version"], path)
 
     # `evidence` on a claim: the layer-2 fix-reference carrier only (a
     # backfilled entry's commit / PR / test lines, free strings in v1 —
@@ -542,7 +563,9 @@ def _validate_claim(data: dict, event_id: str, lineage: str, path: str) -> Event
     )
 
 
-def _validate_layer2(data: dict, claim_class: str, path: str) -> tuple[int, dict[str, str]]:
+def _validate_layer2(
+    data: dict, claim_class: str, version: int, path: str
+) -> tuple[int, dict[str, str]]:
     """The layer-2 marking (docs/FORMAT_AMENDMENT_LAYER2.md): all-or-nothing.
 
     `layer` absent ≡ 1. `layer: 2` requires the full provenance block
@@ -553,7 +576,10 @@ def _validate_layer2(data: dict, claim_class: str, path: str) -> tuple[int, dict
     filter can trust the marking. `unanchored: true` stays allowed — redwood
     invents no anchors (the checker surfaces W-LAYER2-UNANCHORED). No
     verdict/confidence field exists: layer-2 entries record confirmed,
-    fixed knowledge only. Returns (layer, the validated layer-2 fields)."""
+    fixed knowledge only. The version coupling (§2.1): a v2 file MUST carry
+    `layer: 2` with the full block, and `layer: 2` MUST ride `format_version`
+    2 — the bump is how an old install refuses the file cleanly. Returns
+    (layer, the validated layer-2 fields)."""
     raw_layer = data.get("layer")
     if raw_layer is None:
         layer = 1
@@ -568,6 +594,30 @@ def _validate_layer2(data: dict, claim_class: str, path: str) -> tuple[int, dict
         )
     else:
         layer = raw_layer
+
+    if layer == 2 and version != LAYER2_FORMAT_VERSION:
+        raise CheckFailure(
+            Diag(
+                "error",
+                E_LAYER2_SCHEMA,
+                f"layer: 2 requires format_version: {LAYER2_FORMAT_VERSION}"
+                f" (got {version}) — the version bump is how an old install"
+                " refuses a layer-2 file cleanly"
+                " (docs/FORMAT_AMENDMENT_LAYER2.md §2.1)",
+                path,
+            )
+        )
+    if version == LAYER2_FORMAT_VERSION and layer != 2:
+        raise CheckFailure(
+            Diag(
+                "error",
+                E_LAYER2_SCHEMA,
+                f"format_version {LAYER2_FORMAT_VERSION} marks a layer-2 event/cause entry"
+                " and requires layer: 2 with the full provenance block"
+                " (docs/FORMAT_AMENDMENT_LAYER2.md §2.1)",
+                path,
+            )
+        )
 
     present_block = [key for key in LAYER2_ALL_FIELDS if key in data]
     if layer != 2:

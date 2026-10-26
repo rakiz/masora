@@ -26,7 +26,7 @@ from .index import (
     index_dir_for,
     index_stale_reason,
 )
-from .schema import SUPPORTED_FORMAT_VERSION
+from .schema import SUPPORTED_FORMAT_VERSIONS
 from .status import installed_version
 from .sync import (
     FETCH_TIMEOUT_S,
@@ -114,7 +114,8 @@ def _check_tool() -> int:
     print("masora doctor")
     _report(
         OK,
-        f"masora {version} (format_version {SUPPORTED_FORMAT_VERSION},"
+        f"masora {version} (format_version"
+        f" {', '.join(map(str, sorted(SUPPORTED_FORMAT_VERSIONS)))},"
         f" index schema_version {SCHEMA_VERSION})",
     )
     return 0

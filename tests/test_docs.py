@@ -367,9 +367,15 @@ def test_doc_pinned_version_numbers_match_code() -> None:
     from masora import facts, schema
 
     spec = (ROOT / "SPEC.md").read_text(encoding="utf-8")
-    assert f"`format_version` (currently {schema.SUPPORTED_FORMAT_VERSION})" in spec
+    assert (
+        f"`format_version` (currently {schema.SUPPORTED_FORMAT_VERSION}"
+        f" and {schema.LAYER2_FORMAT_VERSION}"
+    ) in spec
     format_doc = (ROOT / "FORMAT.md").read_text(encoding="utf-8")
-    assert f"currently `{schema.SUPPORTED_FORMAT_VERSION}`" in format_doc
+    assert (
+        f"(`{schema.SUPPORTED_FORMAT_VERSION}` for layer-1 files,"
+        f" `{schema.LAYER2_FORMAT_VERSION}` for layer-2 files"
+    ) in format_doc
     cppgraph_doc = (ROOT / "docs" / "CPPGRAPH_INTEGRATION.md").read_text(encoding="utf-8")
     assert f'"contract_version": {facts.CONTRACT_VERSION},' in cppgraph_doc
     assert f"strict integer `{facts.CONTRACT_VERSION_V4}`" in cppgraph_doc

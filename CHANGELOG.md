@@ -8,6 +8,24 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **Layer-2 format versioning (follow-up to the layer-2 amendment)** — a
+  layer-2 event file now carries `format_version: 2` (per-file version,
+  layer-1 files stay at `1`, mixed bases allowed, no data migration): the
+  base is shared across multiple masora installs, and the version bump — not
+  per-field unknown-field noise — is how an OLD install refuses a layer-2
+  file, with the one clean `E-VERSION` refusal it already emits (`unsupported
+  format_version 2 (supported majors: [1])`). The schema layer accepts majors
+  `{1, 2}` (`SUPPORTED_FORMAT_VERSIONS`); `format_version: 2` is valid only
+  on a claim carrying `layer: 2` with the full provenance block, and `layer:
+  2` on a v1 file is rejected (both `E-LAYER2-SCHEMA`). The `note` write path
+  stamps version 2 on layer-2 entries; `status`/`doctor` report the supported
+  set. Reading layer-2 entries requires an up-to-date masora.
+  (docs/FORMAT_AMENDMENT_LAYER2.md §2.1, `masora/schema.py`, `masora/mcp.py`,
+  `masora/status.py`, `masora/doctor.py`, FORMAT.md §4/§5.1/§7.3, SPEC.md,
+  docs/TROUBLESHOOTING.md, tests/.)
+
 ### Added
 
 - **Layer 2: the redwood event/cause knowledge layer**

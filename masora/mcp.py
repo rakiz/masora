@@ -21,6 +21,7 @@ from .audit import STATEMENT_MAX
 from .checker import _parse_event_file, discover_event_files
 from .diagnostics import (
     E_HISTORY_UNKNOWN,
+    E_KEYED_LAYER,
     E_MCP_ANCHOR,
     E_MCP_ARGS,
     E_MCP_DRIFT,
@@ -36,6 +37,7 @@ from .diagnostics import (
 from .explain import ExplainError, _lineage_records, explain_lineage
 from .history import HistoryError, history_lineage
 from .index import (
+    LAYER2_FILTER_FIELDS,
     IndexingError,
     _open_index,
     _stored_meta,
@@ -45,6 +47,7 @@ from .index import (
     index_stale_reason,
     search_dedup_line,
     search_index_capped,
+    search_layer2_capped,
     search_omitted_line,
     search_result_lines,
     search_symbol_capped,
@@ -332,6 +335,15 @@ def _tool_note(args: dict) -> str:
     anchor_refs = _opt_strlist(args, "anchors")
     questions = _opt_strlist(args, "questions")
     keywords = _opt_strlist(args, "keywords")
+    # Layer-2 marking (docs/FORMAT_AMENDMENT_LAYER2.md): passed through as
+    # given — the schema validation (all-or-nothing, enums, the structural
+    # rejection) refuses an incomplete marking at the post-check, so a
+    # half-marked claim never lands.
+    layer2_args = {
+        key: _opt_str(args, key)
+        for key in ("origin", "entry_kind", "task_id", "revision", "error_class", "reprocase")
+    }
+    layer2_args = {k: v for k, v in layer2_args.items() if v is not None}
 
     graph_commit = None
     if anchor_refs and unanchored:
@@ -405,6 +417,16 @@ def _tool_note(args: dict) -> str:
         data["questions"] = questions
     if keywords:
         data["keywords"] = keywords
+    if layer2_args:
+        data.update(layer2_args)
+        # `layer: 2` is implied when the full provenance block is given — the
+        # schema's all-or-nothing rule refuses any partial marking (a missing
+        # block field surfaces as E-LAYER2-SCHEMA at the post-check).
+        if all(
+            name in layer2_args
+            for name in ("origin", "entry_kind", "task_id", "revision", "error_class")
+        ):
+            data["layer"] = 2
 
     # M3: ONE shared full-base pass — the pre-check the write reuses; the
     # post-check validates the touched lineage + the global invariants.
@@ -732,11 +754,17 @@ def _read_index_context(args: dict) -> tuple[Path, Path]:
 def _tool_search(args: dict) -> str:
     query = _opt_str(args, "query")
     symbol = _opt_str(args, "symbol")
+    layer2_raw = args.get("layer2")
+    layer2 = _layer2_filter_mapping(layer2_raw)
     if query is not None and symbol is not None:
         raise WriteError(
             Diag("error", E_MCP_ARGS, "arguments 'query' and 'symbol' are mutually exclusive")
         )
-    if query is None and symbol is None:
+    if symbol is not None and layer2 is not None:
+        raise WriteError(
+            Diag("error", E_MCP_ARGS, "arguments 'symbol' and 'layer2' are mutually exclusive")
+        )
+    if query is None and symbol is None and layer2 is None:
         raise WriteError(
             Diag("error", E_MCP_ARGS, "one of the arguments 'query' or 'symbol' is required")
         )
@@ -744,7 +772,9 @@ def _tool_search(args: dict) -> str:
     base_dir, repo = _resolve_read_context(args)
     db, repo = _read_index_context(args)
     try:
-        if symbol is not None:
+        if layer2 is not None:
+            hits, total, hidden_dupes = search_layer2_capped(db, layer2, query=query)
+        elif symbol is not None:
             hits, total, hidden_dupes = search_symbol_capped(db, symbol, any_version=any_version)
         else:
             hits, total, hidden_dupes = search_index_capped(
@@ -765,6 +795,34 @@ def _tool_search(args: dict) -> str:
     if omitted:
         lines.append(search_omitted_line(omitted, symbol if symbol is not None else query or ""))
     return "\n".join(lines)
+
+
+def _layer2_filter_mapping(raw: object) -> dict[str, str] | None:
+    """The keyed layer-2 filter mapping of the `search` tool
+    (docs/FORMAT_AMENDMENT_LAYER2.md): None when absent; unknown fields and
+    empty/non-string values are refused with E-KEYED-LAYER (fail-closed — a
+    malformed filter never loosely matches)."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise WriteError(
+            Diag("error", E_KEYED_LAYER, "layer2 must be a mapping of filter field to string")
+        )
+    unknown = sorted(set(raw) - set(LAYER2_FILTER_FIELDS))
+    if unknown:
+        raise WriteError(
+            Diag(
+                "error",
+                E_KEYED_LAYER,
+                f"unknown layer2 filter field(s) {unknown} — allowed: {sorted(LAYER2_FILTER_FIELDS)}",
+            )
+        )
+    for key, value in raw.items():
+        if not isinstance(value, str) or not value.strip():
+            raise WriteError(
+                Diag("error", E_KEYED_LAYER, f"layer2 filter {key!r} must be a non-empty string")
+            )
+    return {k: v for k, v in raw.items()}
 
 
 def _tool_explain(args: dict) -> str:
@@ -1199,6 +1257,30 @@ TOOLS = [
                     "type": "integer",
                     "description": "integer >= 0, read against name",
                 },
+                "origin": _str(
+                    description="layer-2 marking (docs/FORMAT_AMENDMENT_LAYER2.md): the"
+                    " producing pipeline's identifier (first value redwood-bf-triage); all"
+                    " five block fields (origin, entry_kind, task_id, revision, error_class)"
+                    " are required together and mark the claim layer 2"
+                ),
+                "entry_kind": {
+                    "type": "string",
+                    "enum": ["mechanism", "known_issue", "reprocase"],
+                    "description": "layer-2 entry kind — the failure-knowledge partition",
+                },
+                "task_id": _str(
+                    description="layer-2: the investigation/task identifier (keyed read-back key)"
+                ),
+                "revision": _str(
+                    description="layer-2: the FAILING revision the problem was observed on —"
+                    " opaque to Masora, never probed as a git SHA (keyed read-back key)"
+                ),
+                "error_class": _str(
+                    description="layer-2: the failure's error class (keyed read-back key)"
+                ),
+                "reprocase": _str(
+                    description="layer-2, optional: the reprocase reference — indexed, never resolved"
+                ),
             },
             ["statement", "summary", "repo_root"],
             description=(
@@ -1427,6 +1509,20 @@ TOOLS = [
                     " ones — for archaeology of knowledge established on other release lines;"
                     " each hit reports the hit version's own git relation. Refuted versions are"
                     " never searched (the history tool owns refuted archaeology)",
+                },
+                "layer2": {
+                    "type": "object",
+                    "description": "keyed layer-2 lookup (docs/FORMAT_AMENDMENT_LAYER2.md):"
+                    " equality filters over the layer-2 event/cause entries — origin,"
+                    " entry_kind (mechanism|known_issue|reprocase), task_id, revision,"
+                    " error_class; each optional, empty mapping lists every layer-2 entry."
+                    " Mutually exclusive with symbol; a query, when given, ANDs the content"
+                    " FTS match. The read-back of what the gated layer-2 writes produced",
+                    "properties": {
+                        name: _str(description=f"equality filter on {name}")
+                        for name in LAYER2_FILTER_FIELDS
+                    },
+                    "additionalProperties": False,
                 },
                 **{k: v for k, v in _BASE_PROPS.items() if k != "repo_root"},
                 "repo_root": _str(

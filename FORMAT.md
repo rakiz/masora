@@ -102,9 +102,24 @@ References between events are always **ULIDs**, never file paths.
 | `summary` | string | single line, no control characters, ≤ 120 characters |
 | `questions` | list, optional | claims only: 1–5 non-empty single-line strings — the READER QUESTIONS this claim answers (concept names, behaviours, decisions — specific, never generic like "How does this work?"); exact-duplicate strings rejected within a list; no semantics in the fold, the anchors or lineage identity — the index FTS matches a claim through its questions and surfaces the matched question |
 | `keywords` | list, optional | claims only: 1–10 non-empty single-line strings — the ALTERNATE VOCABULARY a reader might query with (synonyms, domain terms, event/test/component names); exact-duplicate strings rejected within a list; no semantics in the fold, the anchors or lineage identity — the index FTS matches a claim through its keywords and surfaces the matched keyword |
-| `evidence` | list | pointers proving a statement (graph query, file range, test name, URL); mandatory and non-empty on `.verify` (for a structural target it includes the replay line on match, or the `proof not replayed` qualifier when the provider is unavailable or the tool is unsupported — see §5.2); optional on `.doubt`/`.undoubt`/`.refute`/`.unrefute`/`.same-as`; forbidden on `.claim`; v1 accepts free strings, a structured locator form (`{kind, ref, digest?, range?}`) is reserved for later — the writer normalizes, never the agent's raw prose alone |
+| `evidence` | list | pointers proving a statement (graph query, file range, test name, URL); mandatory and non-empty on `.verify` (for a structural target it includes the replay line on match, or the `proof not replayed` qualifier when the provider is unavailable or the tool is unsupported — see §5.2); optional on `.doubt`/`.undoubt`/`.refute`/`.unrefute`/`.same-as`; on `.claim` allowed only when `layer: 2` (the backfill fix-reference carrier — docs/FORMAT_AMENDMENT_LAYER2.md §6); v1 accepts free strings, a structured locator form (`{kind, ref, digest?, range?}`) is reserved for later — the writer normalizes, never the agent's raw prose alone |
 | `anchors` | list | `{provider, identity, fingerprint, snapshot?}`; `snapshot` is provider-typed (code: `{edges, neighbours}`) |
 | `snapshots` | mapping | `.verify` only — this event's own suspect snapshot keyed by anchor identity, same per-anchor value shape as the claim's anchor snapshots |
+| `layer` | integer, optional, claim-only | `1` \| `2`; absent ≡ `1`. `2` marks an event/cause entry — a failure-signature knowledge record (docs/FORMAT_AMENDMENT_LAYER2.md) — and REQUIRES the layer-2 provenance block (`origin`, `entry_kind`, `task_id`, `revision`, `error_class`, all mandatory together iff `layer: 2`). Query/injection metadata only: no semantics in the fold, the anchors or lineage identity; a v2+ claim version of a layer-2 lineage repeats the layer-2 fields (per-version content, like every claim field) |
+| `origin` | string, claim-only, conditional | Mandatory iff `layer: 2`; forbidden otherwise. Non-empty single-line quoted string; the writer-asserted identifier of the knowledge's producing pipeline — first value `redwood-bf-triage`. Lives ALONGSIDE `source`/`name`/`effort`, never instead: a layer-2 claim still carries the full unified provenance, and "never forge `source: human`" plus the declarative-provenance trust path are unchanged |
+| `entry_kind` | enum, claim-only, conditional | Mandatory iff `layer: 2`; forbidden otherwise. `mechanism` \| `known_issue` \| `reprocase`. Named `entry_kind` (not `kind`): `kind` is the event kind and stays untouched |
+| `task_id` | string, claim-only, conditional | Mandatory iff `layer: 2`; forbidden otherwise. Non-empty quoted single-line string; the investigation/task identifier the entry came from. Part of the keyed read-back key |
+| `revision` | string, claim-only, conditional | Mandatory iff `layer: 2`; forbidden otherwise. Non-empty quoted single-line string; the FAILING revision of the problem itself (may differ from the claim's establishing commit). Opaque to Masora: never interpreted as a git SHA, never probed by gitctx, never a ranking or validity input. Part of the keyed read-back key |
+| `error_class` | string, claim-only, conditional | Mandatory iff `layer: 2`; forbidden otherwise. Non-empty quoted single-line string; the failure's error class. Part of the keyed read-back key |
+| `reprocase` | string, claim-only, optional | Non-empty quoted single-line string, only meaningful when `layer: 2`; the reprocase reference (redwood-native — Masora never resolves it). Indexed for the keyed lookup, no reference semantics — a `targets`-like resolution is never attempted |
+
+Layer-2 entries record CONFIRMED knowledge only: an investigation that ends
+without a confirmed fix writes NOTHING to the base (the writer's own ledger
+holds the interim state) — there is deliberately NO `verdict` or `confidence`
+field. Backfill is a documented use, not a mechanism: a retroactive analysis
+of PAST incidents already fixed may create layer-2 entries after the fact;
+the fix reference (commit / PR / test) rides the free-string `evidence` field
+(docs/FORMAT_AMENDMENT_LAYER2.md §6).
 
 A claim is v1 iff `id == lineage` (the lineage ULID is the first version's
 ULID); v2+ means `id != lineage`.
@@ -172,13 +187,13 @@ accepted files use block style throughout.
 
 | Kind | Required | Optional | Forbidden |
 |---|---|---|---|
-| `claim` | `class`, `source`, `summary`, `statement`, `anchors` (unless unanchored), `recorded_at`, `unanchored`; conditional `unanchored_reason` (iff `unanchored`), `proof_query` (iff `class: structural`), `reason` (v2+ or `contradicts`) | `name`, `effort` (iff `source: llm`), `cost_tokens`, `contradicts` (⇒ `reason`), `questions`, `keywords` | `targets`, `actor`, `model`, `verified_at`, `evidence`, `snapshots` |
-| `verify` | `targets`, `source`, `verified_at`, `evidence` (non-empty), `snapshots` | `name`, `effort` (iff `source: llm`) | `actor`, `model`, `reason`, `contradicts`, `summary`, `statement`, `anchors`, `class`, `unanchored`, `cost_tokens`, `recorded_at` |
-| `doubt` | `targets` (a verify ULID), `source`, `reason`, `recorded_at` | `name`, `effort` (iff `source: llm`), `evidence` | `actor`, `model`, `verified_at`, `snapshots`, `anchors`, `summary`, `statement`, `class`, `contradicts`, `cost_tokens` |
-| `undoubt` | `targets` (the doubt's ULID), `source`, `reason`, `recorded_at` | `name`, `effort` (iff `source: llm`), `evidence` | `actor`, `model`, `verified_at`, `snapshots`, `anchors`, `summary`, `statement`, `class`, `contradicts`, `cost_tokens` |
-| `refute` | `targets` (any event ULID), `source`, `reason`, `recorded_at` | `name`, `effort` (iff `source: llm`), `evidence` | `actor`, `model`, `verified_at`, `snapshots`, `anchors`, `summary`, `statement`, `class`, `contradicts`, `cost_tokens` |
-| `unrefute` | `targets` (the refute's ULID), `source`, `reason`, `recorded_at` | `name`, `effort` (iff `source: llm`), `evidence` | `actor`, `model`, `verified_at`, `snapshots`, `anchors`, `summary`, `statement`, `class`, `contradicts`, `cost_tokens` |
-| `same-as` | `targets` (THIS lineage's founder claim ULID), `canonical` (another lineage's founder ULID), `source`, `reason`, `recorded_at` | `name`, `effort` (iff `source: llm`), `evidence`, `cost_tokens` | `actor`, `model`, `verified_at`, `snapshots`, `anchors`, `summary`, `statement`, `class`, `unanchored`, `unanchored_reason`, `contradicts`, `proof_query`, `questions`, `keywords` |
+| `claim` | `class`, `source`, `summary`, `statement`, `anchors` (unless unanchored), `recorded_at`, `unanchored`; conditional `unanchored_reason` (iff `unanchored`), `proof_query` (iff `class: structural`), `reason` (v2+ or `contradicts`), layer-2 block `origin`/`entry_kind`/`task_id`/`revision`/`error_class` (all together iff `layer: 2`), `evidence` (iff `layer: 2` — the backfill fix-reference carrier) | `name`, `effort` (iff `source: llm`), `cost_tokens`, `contradicts` (⇒ `reason`), `questions`, `keywords`, `reprocase` (iff `layer: 2`) | `targets`, `actor`, `model`, `verified_at`, `snapshots` |
+| `verify` | `targets`, `source`, `verified_at`, `evidence` (non-empty), `snapshots` | `name`, `effort` (iff `source: llm`) | `actor`, `model`, `reason`, `contradicts`, `summary`, `statement`, `anchors`, `class`, `unanchored`, `cost_tokens`, `recorded_at`, `layer`, `origin`, `entry_kind`, `task_id`, `revision`, `error_class`, `reprocase` |
+| `doubt` | `targets` (a verify ULID), `source`, `reason`, `recorded_at` | `name`, `effort` (iff `source: llm`), `evidence` | `actor`, `model`, `verified_at`, `snapshots`, `anchors`, `summary`, `statement`, `class`, `contradicts`, `cost_tokens`, `layer`, `origin`, `entry_kind`, `task_id`, `revision`, `error_class`, `reprocase` |
+| `undoubt` | `targets` (the doubt's ULID), `source`, `reason`, `recorded_at` | `name`, `effort` (iff `source: llm`), `evidence` | `actor`, `model`, `verified_at`, `snapshots`, `anchors`, `summary`, `statement`, `class`, `contradicts`, `cost_tokens`, `layer`, `origin`, `entry_kind`, `task_id`, `revision`, `error_class`, `reprocase` |
+| `refute` | `targets` (any event ULID), `source`, `reason`, `recorded_at` | `name`, `effort` (iff `source: llm`), `evidence` | `actor`, `model`, `verified_at`, `snapshots`, `anchors`, `summary`, `statement`, `class`, `contradicts`, `cost_tokens`, `layer`, `origin`, `entry_kind`, `task_id`, `revision`, `error_class`, `reprocase` |
+| `unrefute` | `targets` (the refute's ULID), `source`, `reason`, `recorded_at` | `name`, `effort` (iff `source: llm`), `evidence` | `actor`, `model`, `verified_at`, `snapshots`, `anchors`, `summary`, `statement`, `class`, `contradicts`, `cost_tokens`, `layer`, `origin`, `entry_kind`, `task_id`, `revision`, `error_class`, `reprocase` |
+| `same-as` | `targets` (THIS lineage's founder claim ULID), `canonical` (another lineage's founder ULID), `source`, `reason`, `recorded_at` | `name`, `effort` (iff `source: llm`), `evidence`, `cost_tokens` | `actor`, `model`, `verified_at`, `snapshots`, `anchors`, `summary`, `statement`, `class`, `unanchored`, `unanchored_reason`, `contradicts`, `proof_query`, `questions`, `keywords`, `layer`, `origin`, `entry_kind`, `task_id`, `revision`, `error_class`, `reprocase` |
 
 Provenance is **declarative only**: there is no credential system, fields are
 writer-asserted, and git history + PR review remain the trust path. `effort`
@@ -239,6 +254,16 @@ questions:                     # optional, claims only (FORMAT.md §4): the 1-5
 keywords:                      # optional, claims only (FORMAT.md §4): the 1-10
   - "CSFLE"                                        # alternate vocabulary a reader
   - "change stream"                                # might query with
+layer: 2                       # OPTIONAL, absent == 1; docs/FORMAT_AMENDMENT_LAYER2.md —
+                               # 2 marks an event/cause (failure-signature) entry and
+                               # requires the FULL provenance block below (all-or-nothing)
+origin: "redwood-bf-triage"    # layer-2 only: the producing pipeline's identifier
+entry_kind: "mechanism"        # layer-2 only: mechanism | known_issue | reprocase
+task_id: "BF-1234"             # layer-2 only: the investigation id (keyed read-back key)
+revision: "v8.0.3-rc2"         # layer-2 only: the FAILING revision — opaque to Masora,
+                               #   never a git SHA probe, never a ranking input
+error_class: "CSFLE-range"     # layer-2 only: the failure's error class
+reprocase: null                # layer-2, optional: the reprocase reference (never resolved)
 ```
 
 Cross-field rules (`check`): `unanchored: true` ⇒ `anchors: []` **and**
@@ -261,7 +286,38 @@ mechanics with 1–10 items (`E-KEYWORDS`) — the alternate vocabulary a query
 might use. The `lines` stamp, when present, is TOOL-captured context only
 (never a ranking input — MASORA_DESIGN.md §6.2), validated structurally by
 `check` (shape, quoted keys/values, lexicographic key order); `check` never
-runs git and cannot confirm the recorded merge-bases.
+runs git and cannot confirm the recorded merge-bases. The layer-2 marking
+(docs/FORMAT_AMENDMENT_LAYER2.md), when present, obeys the all-or-nothing
+rule: `layer: 2` ⇒ `origin`, `entry_kind`, `task_id`, `revision`,
+`error_class` all present and well-formed (`E-LAYER2-SCHEMA`), and any of
+them (or `reprocase`) present with `layer` absent or `1` is rejected — either
+the full marking or none of it, so a query-time filter can trust the marking;
+`layer: 2` together with `class: structural` is rejected (`E-LAYER2-STRUCTURAL`:
+an event/cause entry is never a replayable graph fact — the structural
+machinery stays layer-1 only), while `layer: 2` + `unanchored: true` is
+ALLOWED (redwood invents no anchors; the ordinary `unanchored` rules apply,
+surfaced as `W-LAYER2-UNANCHORED`).
+
+### Layer-2 entries — semantics beyond the fields
+
+- **The fold is untouched.** A layer-2 entry is an ordinary lineage: same
+  append-only event files, same verify/refute/doubt lifecycle, same claim-
+  version model, same `same-as` dedup — layer-2 lineages fold, anchor, dedup
+  and resolve EXACTLY like layer 1, and the brute-force fold oracle is
+  untouched. No new event kind, no new activity rule, no enum change.
+- **Read-back**: the keyed lookup `(task_id, revision, error_class)` (plus
+  the optional `origin`/`entry_kind` filters) is a FILTER on the existing
+  `masora search` / MCP `search` surfaces — never a dedicated tool, never
+  SQLite access outside Masora. `revision` is displayed as the attribution
+  it is and is never a ranking input.
+- **Injection is layer-1 only.** `masora facts` (the cppgraph injection)
+  emits layer-2 entries NEVER; layer-2 knowledge is reachable through the
+  keyed search filter and FTS only. This is a settled rule
+  (docs/FORMAT_AMENDMENT_LAYER2.md §6).
+- **Index**: the layer-2 fields are stored per version (schema v8, rebuilt —
+  never migrated); `entry_kind`/`error_class` join the matchable vocabulary
+  only through the keyed filter path — the content FTS (summary + statement,
+  questions/keywords union) is not diluted with them.
 
 ### 5.2 `.verify`
 

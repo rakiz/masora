@@ -26,6 +26,7 @@ from .diagnostics import (
     E_IDX_QUERY,
     E_IDX_REPO,
     E_IDX_WRITE,
+    E_KEYED_LAYER,
     E_YAML,
     W_CTX_DEGRADED,
     W_IDX_CORRUPT,
@@ -39,7 +40,7 @@ from .schema import EventRecord, validate_event
 from .sync import SyncError, _tombstone_pairs, git_env, run_git
 from .ulid import is_ulid
 
-SCHEMA_VERSION = "7"
+SCHEMA_VERSION = "8"
 
 DDL = """
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -67,7 +68,14 @@ CREATE TABLE versions (
     name TEXT,
     effort TEXT,
     relation TEXT,
-    established_commit TEXT
+    established_commit TEXT,
+    layer INTEGER NOT NULL DEFAULT 1,
+    origin TEXT,
+    entry_kind TEXT,
+    task_id TEXT,
+    revision TEXT,
+    error_class TEXT,
+    reprocase TEXT
 );
 CREATE INDEX versions_by_lineage ON versions (lineage);
 CREATE TABLE anchors (
@@ -391,6 +399,131 @@ def search_symbol(db: Path, symbol: str, any_version: bool = False) -> list[Sear
     return search_symbol_capped(db, symbol, any_version)[0]
 
 
+# The keyed layer-2 filter fields (docs/FORMAT_AMENDMENT_LAYER2.md): the
+# read-back key `(task_id, revision, error_class)` plus the provenance
+# filters `origin`/`entry_kind`. `reprocase` is indexed but is NOT a filter —
+# it carries no reference semantics (REDWOOD_INTEGRATION.md item 12).
+LAYER2_FILTER_FIELDS = ("origin", "entry_kind", "task_id", "revision", "error_class")
+
+_LAYER2_SQL_TEMPLATE = """
+SELECT search.lineage, search.version, search.summary, lineages.displayed,
+       lineages.resolution, lineages.verification, lineages.suspect,
+       lineages.doubted, lineages.pending, lineages.unknown, lineages.unanchored,
+       versions.refuted, versions.relation, lineages.off_version,
+       lineages.context_ordering, lineages.alias_of, NULL,
+       versions.layer, versions.origin, versions.entry_kind, versions.task_id,
+       versions.revision, versions.error_class, versions.reprocase
+FROM lineages JOIN search ON search.version = COALESCE(
+    lineages.displayed,
+    (SELECT versions.version FROM versions WHERE versions.lineage = lineages.lineage
+     ORDER BY versions.version DESC LIMIT 1)
+)
+JOIN versions ON versions.version = search.version
+WHERE versions.layer = 2{filters}{match}
+ORDER BY search.lineage
+"""
+
+
+def _validate_layer2_filters(filters: Mapping[str, str]) -> list[tuple[str, str]]:
+    """Keyed-filter validation (E-KEYED-LAYER): only the documented fields,
+    each a non-empty string — a malformed filter is refused, never loosely
+    matched."""
+    unknown = sorted(set(filters) - set(LAYER2_FILTER_FIELDS))
+    if unknown:
+        raise IndexingError(
+            Diag(
+                "error",
+                E_KEYED_LAYER,
+                f"unknown layer-2 filter field(s) {unknown} — allowed:"
+                f" {sorted(LAYER2_FILTER_FIELDS)}",
+            )
+        )
+    clauses: list[tuple[str, str]] = []
+    for name in LAYER2_FILTER_FIELDS:
+        if name not in filters:
+            continue
+        value = filters[name]
+        if not isinstance(value, str) or not value.strip():
+            raise IndexingError(
+                Diag("error", E_KEYED_LAYER, f"layer-2 filter {name!r} must be a non-empty string")
+            )
+        clauses.append((name, value))
+    return clauses
+
+
+def search_layer2_capped(
+    db: Path, filters: Mapping[str, str], query: str | None = None
+) -> tuple[list[SearchHit], int, int]:
+    """The keyed layer-2 lookup (docs/FORMAT_AMENDMENT_LAYER2.md): layer-2
+    entries on their lineages' EFFECTIVE versions, filtered by equality on
+    the passed `(origin?, entry_kind?, task_id?, revision?, error_class?)`
+    and — when a query is given — AND-ed with the content FTS match. Empty
+    filters with no query enumerate every layer-2 entry. Refuted versions
+    are never hits; hits on an actively-aliased lineage are HIDDEN and
+    counted in the returned `hidden_dupes` (the same-as dedup rule). Ranked
+    by lineage/version (no bm25 — a keyed lookup is an equality probe, not a
+    search), capped at `SEARCH_CAP` with the omitted count reported. A
+    malformed filter raises E-KEYED-LAYER."""
+    if not db.is_file():
+        raise IndexingError(
+            Diag("error", E_IDX_NOINDEX, f"no index at {db} — build it with masora index")
+        )
+    clauses = _validate_layer2_filters(filters)
+    where = "".join(f" AND versions.{name} = ?" for name, _ in clauses)
+    params: list[str] = [value for _, value in clauses]
+    match = ""
+    if query is not None and query.strip() and query.strip() != "*":
+        expression = fts_match_expression(query)
+        if not expression:
+            return [], 0, 0
+        match = " AND search MATCH ?"
+        params.append(expression)
+    sql = _LAYER2_SQL_TEMPLATE.format(filters=where, match=match)
+    conn = _open_index(db)
+    try:
+        try:
+            rows = conn.execute(sql, params).fetchall()
+        except sqlite3.OperationalError as exc:
+            raise IndexingError(Diag("error", E_IDX_QUERY, f"invalid FTS query: {exc}")) from exc
+        except sqlite3.DatabaseError as exc:
+            raise IndexingError(_corrupt_diag(db, str(exc))) from exc
+    finally:
+        conn.close()
+    hits = [h for h in (_layer2_hit_from_row(r) for r in rows) if not h.refuted]
+    hidden = sum(1 for h in hits if h.alias_of is not None)
+    visible = [h for h in hits if h.alias_of is None]
+    visible.sort(key=lambda h: (h.lineage, h.version))
+    return visible[:SEARCH_CAP], len(visible), hidden
+
+
+def _layer2_hit_from_row(row: tuple) -> SearchHit:
+    return SearchHit(
+        lineage=row[0],
+        version=row[1],
+        summary=row[2],
+        displayed=row[3],
+        resolution=row[4],
+        verification=row[5],
+        suspect=bool(row[6]),
+        doubted=bool(row[7]),
+        pending=bool(row[8]),
+        unknown=bool(row[9]),
+        unanchored=bool(row[10]),
+        refuted=bool(row[11]),
+        relation=row[12],
+        off_version=bool(row[13]),
+        context_ordering=row[14],
+        alias_of=row[15],
+        layer=row[17],
+        origin=row[18],
+        entry_kind=row[19],
+        task_id=row[20],
+        revision=row[21],
+        error_class=row[22],
+        reprocase=row[23],
+    )
+
+
 class IndexingError(Exception):
     def __init__(self, diag: Diag):
         super().__init__(diag.message)
@@ -462,6 +595,15 @@ class SearchHit:
     rank: float = float("inf")
     matched_questions: tuple[str, ...] = ()
     matched_keywords: tuple[str, ...] = ()
+    # Layer-2 marking (docs/FORMAT_AMENDMENT_LAYER2.md): populated on keyed
+    # layer-2 hits, defaults on every other hit path (layer 1).
+    layer: int = 1
+    origin: str | None = None
+    entry_kind: str | None = None
+    task_id: str | None = None
+    revision: str | None = None
+    error_class: str | None = None
+    reprocase: str | None = None
 
     @property
     def flags(self) -> str:
@@ -486,6 +628,20 @@ class SearchHit:
         version's context. The lineage's degraded ordering renders once, on
         the lineage header (`search_result_lines`), not per hit."""
         return f" [established: {self.relation}]" if self.relation else ""
+
+    @property
+    def layer2_provenance_line(self) -> str:
+        """The layer-2 provenance line rendered under a keyed hit
+        (docs/FORMAT_AMENDMENT_LAYER2.md): the writing pipeline, the entry
+        kind and the keyed-read-back key, plus the reprocase reference when
+        recorded. `revision` is displayed as the attribution it is — never
+        probed as a git SHA, never a ranking input."""
+        parts = [f"layer2: origin={self.origin} entry_kind={self.entry_kind}"]
+        parts.append(f"task_id={self.task_id} revision={self.revision}")
+        parts.append(f"error_class={self.error_class}")
+        if self.reprocase:
+            parts.append(f"reprocase={self.reprocase}")
+        return " ".join(parts)
 
 
 # Search result cap (SPEC: results may be capped, but every cap is reported).
@@ -525,6 +681,8 @@ def search_result_lines(hits: list[SearchHit]) -> list[str]:
         lines.append(header)
         for hit in group:
             lines.append(f"  {hit.version} {hit.summary}{hit.context_suffix}")
+            if hit.layer == 2:
+                lines.append(f"    {hit.layer2_provenance_line}")
             for question in hit.matched_questions:
                 lines.append(f"    matched question: {question}")
             for keyword in hit.matched_keywords:
@@ -1137,8 +1295,9 @@ def _write_db(
                 refuted = claim.record.id in status.refuted
                 conn.execute(
                     "INSERT INTO versions (version, lineage, refuted, summary, statement,"
-                    " source, name, effort, relation, established_commit)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    " source, name, effort, relation, established_commit,"
+                    " layer, origin, entry_kind, task_id, revision, error_class, reprocase)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         claim.record.id,
                         status.lineage,
@@ -1150,6 +1309,13 @@ def _write_db(
                         claim.record.effort,
                         entry.relations.get(claim.record.id),
                         claim.record.timestamp_commit,
+                        claim.record.layer,
+                        claim.record.origin,
+                        claim.record.entry_kind,
+                        claim.record.task_id,
+                        claim.record.revision,
+                        claim.record.error_class,
+                        claim.record.reprocase,
                     ),
                 )
                 for a in claim.anchors:

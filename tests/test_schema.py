@@ -15,6 +15,7 @@ from masora.diagnostics import (
     E_ANCHOR,
     E_FILENAME,
     E_KEYWORDS,
+    E_LAYER2_SCHEMA,
     E_PROOFQUERY,
     E_PROVENANCE,
     E_QUESTIONS,
@@ -121,12 +122,17 @@ def test_unknown_field():
     )
 
 
-@pytest.mark.parametrize(
-    "field", ["targets", "actor", "model", "verified_at", "evidence", "snapshots"]
-)
+@pytest.mark.parametrize("field", ["targets", "actor", "model", "verified_at", "snapshots"])
 def test_forbidden_field_on_claim(field):
     data = apply_overrides(make_claim("01J8Z3K0000000000000000000"), {field: None})
     expect_error(data, "claim", E_SCHEMA)
+
+
+def test_evidence_on_layer1_claim_rejected():
+    """`evidence` on a claim is the layer-2 fix-reference carrier only
+    (docs/FORMAT_AMENDMENT_LAYER2.md §6)."""
+    data = apply_overrides(make_claim("01J8Z3K0000000000000000000"), {"evidence": ["x"]})
+    expect_error(data, "claim", E_LAYER2_SCHEMA)
 
 
 @pytest.mark.parametrize(

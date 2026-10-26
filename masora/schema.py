@@ -9,6 +9,8 @@ from .diagnostics import (
     E_ANCHOR,
     E_FILENAME,
     E_KEYWORDS,
+    E_LAYER2_SCHEMA,
+    E_LAYER2_STRUCTURAL,
     E_PROOFQUERY,
     E_PROVENANCE,
     E_QUESTIONS,
@@ -33,8 +35,19 @@ PROVIDER_VALUES = frozenset({"code"})
 EXPECT_OPS = frozenset({"set-equality", "count", "superset"})
 SUPPORTED_FORMAT_VERSION = 1
 
+# Layer-2 marking (docs/FORMAT_AMENDMENT_LAYER2.md): claim-only, additive-
+# optional, all-or-nothing — `layer: 2` requires the full provenance block,
+# and any block field without `layer: 2` is rejected. Confirmed knowledge
+# only: there is NO verdict/confidence field — an investigation without a
+# confirmed fix writes nothing to the base.
+LAYER_VALUES = frozenset({1, 2})
+ENTRY_KIND_VALUES = frozenset({"mechanism", "known_issue", "reprocase"})
+LAYER2_BLOCK_FIELDS = ("origin", "entry_kind", "task_id", "revision", "error_class")
+LAYER2_OPTIONAL_FIELDS = ("reprocase",)
+LAYER2_ALL_FIELDS = frozenset(LAYER2_BLOCK_FIELDS) | frozenset(LAYER2_OPTIONAL_FIELDS)
+
 FORBIDDEN = {
-    "claim": frozenset({"targets", "actor", "model", "verified_at", "evidence", "snapshots"}),
+    "claim": frozenset({"targets", "actor", "model", "verified_at", "snapshots"}),
     "verify": frozenset(
         {
             "actor",
@@ -156,6 +169,14 @@ OPTIONAL = {
             "reason",
             "questions",
             "keywords",
+            "layer",
+            "origin",
+            "entry_kind",
+            "task_id",
+            "revision",
+            "error_class",
+            "reprocase",
+            "evidence",
         }
     ),
     "verify": frozenset({"name", "effort"}),
@@ -200,6 +221,16 @@ class EventRecord:
     # `same-as` only: the CANONICAL lineage's founder ULID — the format's
     # first cross-lineage reference (FORMAT.md §4); None on every other kind.
     canonical: str | None = None
+    # Layer-2 marking (docs/FORMAT_AMENDMENT_LAYER2.md): claims only,
+    # all-or-nothing — absent `layer` ≡ 1. Query/injection metadata only:
+    # no fold, anchor or lineage-identity semantics.
+    layer: int = 1
+    origin: str | None = None
+    entry_kind: str | None = None
+    task_id: str | None = None
+    revision: str | None = None
+    error_class: str | None = None
+    reprocase: str | None = None
 
 
 def validate_event(data: dict, kind: str, path: str) -> EventRecord:
@@ -228,7 +259,17 @@ def validate_event(data: dict, kind: str, path: str) -> EventRecord:
             )
         )
     for key in data:
-        if key not in REQUIRED[kind] and key not in OPTIONAL[kind] and key not in FORBIDDEN[kind]:
+        if key in LAYER2_ALL_FIELDS or key == "layer":
+            if kind != "claim":
+                raise CheckFailure(
+                    Diag(
+                        "error",
+                        E_LAYER2_SCHEMA,
+                        f"layer-2 field {key!r} is claim-only (present on kind {kind!r})",
+                        path,
+                    )
+                )
+        elif key not in REQUIRED[kind] and key not in OPTIONAL[kind] and key not in FORBIDDEN[kind]:
             raise CheckFailure(
                 Diag("error", E_SCHEMA, f"unknown field {key!r} for kind {kind!r}", path)
             )
@@ -366,6 +407,32 @@ def _validate_claim(data: dict, event_id: str, lineage: str, path: str) -> Event
             )
         )
 
+    layer, layer2_fields = _validate_layer2(data, claim_class, path)
+
+    # `evidence` on a claim: the layer-2 fix-reference carrier only (a
+    # backfilled entry's commit / PR / test lines, free strings in v1 —
+    # docs/FORMAT_AMENDMENT_LAYER2.md §6); forbidden on every layer-1 claim.
+    claim_evidence_count = None
+    if "evidence" in data:
+        if layer != 2:
+            raise CheckFailure(
+                Diag(
+                    "error",
+                    E_LAYER2_SCHEMA,
+                    "evidence on a claim requires layer: 2 (the layer-2 fix-reference carrier)",
+                    path,
+                )
+            )
+        claim_evidence = data["evidence"]
+        if claim_evidence is not None:
+            if not isinstance(claim_evidence, list) or any(
+                not isinstance(item, str) for item in claim_evidence
+            ):
+                raise CheckFailure(
+                    Diag("error", E_SCHEMA, "evidence must be a list of strings", path)
+                )
+            claim_evidence_count = len(claim_evidence)
+
     unanchored_reason = data.get("unanchored_reason")
     if unanchored:
         if not isinstance(unanchored_reason, str) or not unanchored_reason:
@@ -464,8 +531,106 @@ def _validate_claim(data: dict, event_id: str, lineage: str, path: str) -> Event
         timestamp_field="recorded_at",
         timestamp_commit=commit,
         timestamp_graph_commit=graph_commit,
-        evidence_count=None,
+        evidence_count=claim_evidence_count,
+        layer=layer,
+        origin=layer2_fields.get("origin"),
+        entry_kind=layer2_fields.get("entry_kind"),
+        task_id=layer2_fields.get("task_id"),
+        revision=layer2_fields.get("revision"),
+        error_class=layer2_fields.get("error_class"),
+        reprocase=layer2_fields.get("reprocase"),
     )
+
+
+def _validate_layer2(data: dict, claim_class: str, path: str) -> tuple[int, dict[str, str]]:
+    """The layer-2 marking (docs/FORMAT_AMENDMENT_LAYER2.md): all-or-nothing.
+
+    `layer` absent ≡ 1. `layer: 2` requires the full provenance block
+    (`origin`, `entry_kind`, `task_id`, `revision`, `error_class` — non-empty
+    single-line strings; `entry_kind` is an enum) and rejects `class:
+    structural` (an event/cause entry is never a replayable graph fact);
+    any block field present without `layer: 2` is rejected, so a query-time
+    filter can trust the marking. `unanchored: true` stays allowed — redwood
+    invents no anchors (the checker surfaces W-LAYER2-UNANCHORED). No
+    verdict/confidence field exists: layer-2 entries record confirmed,
+    fixed knowledge only. Returns (layer, the validated layer-2 fields)."""
+    raw_layer = data.get("layer")
+    if raw_layer is None:
+        layer = 1
+    elif isinstance(raw_layer, bool) or raw_layer not in LAYER_VALUES:
+        raise CheckFailure(
+            Diag(
+                "error",
+                E_LAYER2_SCHEMA,
+                f"layer must be 1 or 2, got {raw_layer!r}",
+                path,
+            )
+        )
+    else:
+        layer = raw_layer
+
+    present_block = [key for key in LAYER2_ALL_FIELDS if key in data]
+    if layer != 2:
+        if present_block:
+            raise CheckFailure(
+                Diag(
+                    "error",
+                    E_LAYER2_SCHEMA,
+                    "layer-2 field(s) present without layer: 2"
+                    f" ({', '.join(sorted(present_block))}) — either the full marking or none of it",
+                    path,
+                )
+            )
+        return layer, {}
+
+    missing = [key for key in LAYER2_BLOCK_FIELDS if data.get(key) is None]
+    if missing:
+        raise CheckFailure(
+            Diag(
+                "error",
+                E_LAYER2_SCHEMA,
+                f"layer: 2 requires the full provenance block; missing {sorted(missing)}",
+                path,
+            )
+        )
+    if claim_class == "structural":
+        raise CheckFailure(
+            Diag(
+                "error",
+                E_LAYER2_STRUCTURAL,
+                "layer: 2 with class: structural is rejected — an event/cause entry is never"
+                " a replayable graph fact (the structural machinery stays layer-1 only)",
+                path,
+            )
+        )
+    fields: dict[str, str] = {}
+    for key in (*LAYER2_BLOCK_FIELDS, *LAYER2_OPTIONAL_FIELDS):
+        if data.get(key) is None:
+            continue
+        value = _single_line_string(data[key], key, path, E_LAYER2_SCHEMA)
+        if key == "entry_kind" and value not in ENTRY_KIND_VALUES:
+            raise CheckFailure(
+                Diag(
+                    "error",
+                    E_LAYER2_SCHEMA,
+                    f"entry_kind must be one of {sorted(ENTRY_KIND_VALUES)}, got {value!r}",
+                    path,
+                )
+            )
+        fields[key] = value
+    return layer, fields
+
+
+def _single_line_string(value: object, key: str, path: str, code: str) -> str:
+    if not isinstance(value, str) or not value or "\n" in value:
+        raise CheckFailure(
+            Diag("error", code, f"{key} must be a non-empty single-line string", path)
+        )
+    if any(ord(c) < 32 or ord(c) == 127 for c in value):
+        raise CheckFailure(
+            Diag("error", code, f"{key} must be a non-empty single-line string", path)
+        )
+    return value
 
 
 def _validate_targeted(

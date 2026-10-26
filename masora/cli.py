@@ -11,6 +11,7 @@ from .checker import check_base
 from .compact import run as run_compact
 from .diagnostics import (
     E_IDX_QUERY,
+    E_KEYED_LAYER,
     E_NOT_A_BASE,
     E_REPLAY_NO_PROVIDER,
     W_IDX_STALE,
@@ -29,6 +30,7 @@ from .index import (
     index_stale_reason,
     search_dedup_line,
     search_index_capped,
+    search_layer2_capped,
     search_omitted_line,
     search_result_lines,
     search_symbol_capped,
@@ -473,6 +475,27 @@ def main(argv: list[str] | None = None) -> int:
         " own git relation. Refuted versions are never searched (the history tool owns"
         " refuted archaeology)",
     )
+    search.add_argument(
+        "--layer2",
+        action="store_true",
+        help="keyed layer-2 lookup (docs/FORMAT_AMENDMENT_LAYER2.md): return layer-2"
+        " event/cause entries instead of running plain FTS — alone it enumerates every"
+        " layer-2 entry, with the --layer2-* filters it is the keyed read-back; a positional"
+        " query, when given, ANDs the content FTS match. Mutually exclusive with --symbol",
+    )
+    for flag, field_name in (
+        ("--layer2-origin", "layer2_origin"),
+        ("--layer2-entry-kind", "layer2_entry_kind"),
+        ("--layer2-task-id", "layer2_task_id"),
+        ("--layer2-revision", "layer2_revision"),
+        ("--layer2-error-class", "layer2_error_class"),
+    ):
+        search.add_argument(
+            flag,
+            default=None,
+            metavar="VALUE",
+            help=f"layer-2 equality filter on {field_name.removeprefix('layer2_').replace('_', '-')} (implies --layer2)",
+        )
     explain = sub.add_parser(
         "explain",
         help="the complete story of ONE lineage, statuses included (fresh fold, never the index)",
@@ -688,7 +711,9 @@ def main(argv: list[str] | None = None) -> int:
         # exactly as when the query positional is required).
         if args.symbol and args.query:
             search.error("--symbol and a positional query are mutually exclusive")
-        if args.query is None and args.symbol is None:
+        if args.symbol and _layer2_filters(args) is not None:
+            search.error("--symbol and the layer-2 filters are mutually exclusive")
+        if args.query is None and args.symbol is None and _layer2_filters(args) is None:
             if args.base_dir is None:
                 search.error("provide a query or --symbol")
             args.query, args.base_dir = str(args.base_dir), None
@@ -750,7 +775,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "index":
         return _run_index(args.base_dir, args.repo, args.cppgraph, args.no_cppgraph)
     if args.command == "search":
-        return _run_search(args.base_dir, args.query, args.repo, args.any_version, args.symbol)
+        return _run_search(
+            args.base_dir,
+            args.query,
+            args.repo,
+            args.any_version,
+            args.symbol,
+            layer2=_layer2_filters(args),
+        )
     if args.command == "explain":
         return _run_explain(args.base_dir, args.lineage_id, args.repo)
     if args.command == "history":
@@ -947,12 +979,26 @@ def _unresolved_base_message(repo: Path) -> str:
     )
 
 
+def _layer2_filters(args) -> dict[str, str] | None:
+    """The keyed layer-2 filter mapping from the CLI flags (None when none was
+    given): any --layer2-* value implies the layer-2 mode, as does --layer2."""
+    filters = {
+        name: getattr(args, f"layer2_{name}")
+        for name in ("origin", "entry_kind", "task_id", "revision", "error_class")
+        if getattr(args, f"layer2_{name}") is not None
+    }
+    if args.layer2 or filters:
+        return filters
+    return None
+
+
 def _run_search(
     base_dir: Path,
     query: str | None,
     repo: Path,
     any_version: bool = False,
     symbol: str | None = None,
+    layer2: dict[str, str] | None = None,
 ) -> int:
     print(f"masora search {base_dir}")
     if not base_dir.is_dir():
@@ -960,7 +1006,9 @@ def _run_search(
         return 1
     db = index_db_path(base_dir, repo)
     try:
-        if symbol is not None:
+        if layer2 is not None:
+            hits, total, hidden_dupes = search_layer2_capped(db, layer2, query=query)
+        elif symbol is not None:
             hits, total, hidden_dupes = search_symbol_capped(db, symbol, any_version=any_version)
         else:
             hits, total, hidden_dupes = search_index_capped(
@@ -968,7 +1016,7 @@ def _run_search(
             )
     except IndexingError as exc:
         print(f"  {exc.diag.render()}")
-        return 2 if exc.diag.code == E_IDX_QUERY else 1
+        return 2 if exc.diag.code in (E_IDX_QUERY, E_KEYED_LAYER) else 1
     stale_reason = index_stale_reason(db, base_dir, repo)
     if stale_reason is not None:
         stale = Diag("warning", W_IDX_STALE, f"{stale_reason} — rerun masora index")

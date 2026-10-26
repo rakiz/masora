@@ -610,11 +610,16 @@ and adds FTS5 search. Section references are to MASORA_DESIGN.md.
   unindexed) — one row per claim question (FORMAT.md §4), and the
   per-keyword FTS5 table `keywords` (keyword; version + keyword_ordinal
   unindexed) — one row per claim keyword (the alternate vocabulary, FORMAT.md
-  §4), so the matched question/keyword text can be surfaced. Schema version 7
+  §4), so the matched question/keyword text can be surfaced. Schema version 8
   (a foreign-version DB is
   refused with `E-IDX-CORRUPT` and `masora index` rebuilds — the index is
   disposable; §12.16(p): a schema bump needs no migration, rebuild the
-  index; bases without questions/keywords rebuild cleanly).
+  index; bases without questions/keywords rebuild cleanly). Versions carry
+  the layer-2 marking columns (`layer`, `origin`, `entry_kind`, `task_id`,
+  `revision`, `error_class`, `reprocase` — docs/FORMAT_AMENDMENT_LAYER2.md);
+  the keyed layer-2 lookup is an equality filter on the effective versions
+  (`search_layer2_capped`, surfaced as `masora search --layer2-*` flags and
+  the MCP `search` `layer2` mapping), and `masora facts` emits layer-1 only.
   Tombstoned lineages (and tombstoned event ids) are excluded.
 - **Search union**: `search_index` runs the content MATCH (summary +
    statement only — questions/keywords never dilute it) plus the questions

@@ -10,6 +10,36 @@
 
 ### Added
 
+- **Layer 2: the redwood event/cause knowledge layer**
+  (docs/FORMAT_AMENDMENT_LAYER2.md — failure-signature knowledge stored as
+  ordinary lineages, marked at claim time): a claim may carry `layer: 2`
+  with its provenance block — `origin` (the producing pipeline, first value
+  `redwood-bf-triage`), `entry_kind` (`mechanism` | `known_issue` |
+  `reprocase`), `task_id`, `revision` (the failing revision, redwood-native —
+  opaque to Masora, never probed by gitctx) and `error_class` — all mandatory
+  together with `layer: 2` (all-or-nothing marking), plus the optional
+  `reprocase`; absence of `layer` means layer 1 and every existing event file
+  stays valid unchanged (`format_version` stays 1). Layer-2 lineages fold,
+  anchor, dedup and resolve EXACTLY like layer 1 — no new event kind, no fold
+  change, no new activity rule. The SQLite index gains schema v8 (rebuild, no
+  migration): new `versions` columns `layer` (default 1), `origin`,
+  `entry_kind`, `task_id`, `revision`, `error_class`, `reprocase` (NULL on
+  layer-1 rows). The keyed read-back `(task_id, revision, error_class)` is a
+  filter on the existing read surfaces: MCP `search` takes a `layer2` mapping,
+  `masora search` the `--layer2`/`--layer2-*` flags; an empty filter
+  enumerates every layer-2 entry, a positional query ANDs the content FTS
+  match, hits render with a `layer2:` provenance line, and a malformed filter
+  is refused with `E-KEYED-LAYER`. `masora facts` emits layer-2 entries NEVER
+  (injection is layer-1 only; a pointer fact to a layer-2 canonical lineage is
+  suppressed with it). New diagnostics `E-LAYER2-SCHEMA`,
+  `E-LAYER2-STRUCTURAL`, `E-KEYED-LAYER`, `W-LAYER2-UNANCHORED`
+  (TROUBLESHOOTING rows in the same change). (`masora/schema.py`,
+  `masora/checker.py`, `masora/frontmatter.py`, `masora/index.py`,
+  `masora/facts.py`, `masora/cli.py`, `masora/mcp.py`,
+  `masora/diagnostics.py`, tests/, FORMAT.md, SPEC.md,
+  docs/FORMAT_AMENDMENT_LAYER2.md, docs/ARCHITECTURE.md,
+  docs/TROUBLESHOOTING.md.)
+
 - **Wave 5: the `same-as` dedup event** (DESIGN-replay-recheck-same-as.md §4 —
   duplicate lineages collapse without violating append-only): a new `.same-as`
   event kind lives in the DUPLICATE lineage, targets that lineage's founder

@@ -23,6 +23,7 @@ from .diagnostics import (
     E_YAML,
     W_DANGLING,
     W_FOUNDER,
+    W_LAYER2_UNANCHORED,
     W_REPLAY,
     W_SAME_AS_DUP,
     W_SKEW,
@@ -160,6 +161,18 @@ def check_base(base_dir: Path) -> CheckResult:
                 f"proof replay not wired in standalone check: {structural_count} structural claim(s) not replayed, outcome unknown",
             )
         )
+    for record in valid:
+        if record.kind == "claim" and record.layer == 2 and record.unanchored:
+            diags.append(
+                Diag(
+                    "warning",
+                    W_LAYER2_UNANCHORED,
+                    f"layer-2 claim {record.id} is unanchored — permitted (redwood invents no"
+                    " anchors) but the entry cannot participate in code→problem navigation"
+                    " until a later version anchors it",
+                    record.path,
+                )
+            )
     structural_claims = [
         StructuralClaim(r.id, r.lineage, r.path, r.proof_query)
         for r in valid

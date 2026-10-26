@@ -50,6 +50,11 @@ drift on four axes — base HEAD, code HEAD, graph indexed commit, and
 filesystem freshness: events written after the build move no git HEAD —
 W-IDX-STALE semantics) and per-lineage `unknown` flags (W-IDX-GRAPH
 semantics).
+
+Layer-2 lineages (docs/FORMAT_AMENDMENT_LAYER2.md) are EXCLUDED from the
+injection — the settled layer-1-only rule: layer-2 content never emits in
+`masora facts` output, it is reachable through the keyed search filter and
+FTS only.
 """
 
 from __future__ import annotations
@@ -200,6 +205,14 @@ def _facts(repo: Path, symbols: list[str] | None) -> dict:
             ) = row
             lineages_examined += 1
             if alias_of is not None:
+                # Layer-2 content never injects (docs/FORMAT_AMENDMENT_LAYER2.md
+                # §6): a pointer to a layer-2 canonical lineage would inject its
+                # summary — excluded like the lineage itself.
+                founder_layer = conn.execute(
+                    "SELECT layer FROM versions WHERE version = ?", (alias_of,)
+                ).fetchone()
+                if founder_layer is not None and founder_layer[0] == 2:
+                    continue
                 fact = _pointer_fact(
                     conn,
                     lineage,
@@ -221,6 +234,15 @@ def _facts(repo: Path, symbols: list[str] | None) -> dict:
                     (lineage,),
                 ).fetchone()
                 effective = newest[0] if newest else None
+            if effective is not None:
+                layer_row = conn.execute(
+                    "SELECT layer FROM versions WHERE version = ?", (effective,)
+                ).fetchone()
+                if layer_row is not None and layer_row[0] == 2:
+                    # Layer-1 only (docs/FORMAT_AMENDMENT_LAYER2.md §6): the
+                    # cppgraph injection emits layer-2 entries never — redwood
+                    # reaches them through the keyed search filter only.
+                    continue
             matched: list[str] = []
             summary = ""
             source: str | None = None

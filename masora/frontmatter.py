@@ -42,6 +42,15 @@ _QUOTED_VALUE_KEYS = frozenset(
         "provider_version",
         "identity",
         "neighbours",
+        # Layer-2 provenance block (docs/FORMAT_AMENDMENT_LAYER2.md): quoted
+        # like every writer-asserted identifier, so the canonical form is
+        # byte-stable for the append-only diff.
+        "origin",
+        "entry_kind",
+        "task_id",
+        "revision",
+        "error_class",
+        "reprocase",
     }
 )
 _IDENTITY_KEYED_MAPS = frozenset({"snapshots", "neighbours", "lines"})

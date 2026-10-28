@@ -16,12 +16,14 @@ import pytest
 from helpers import (
     SHA,
     ULID_L1,
+    fingerprint_doc,
+    install_stub_cppgraph,
+    install_stub_graph,
     make_claim,
     make_doubt,
     make_same_as,
     make_verify,
     write_event,
-    write_graph_db,
 )
 
 from masora.audit import STATEMENT_MAX
@@ -131,10 +133,14 @@ def home(tmp_path: Path) -> Path:
 
 
 @pytest.fixture
-def env(home: Path, monkeypatch) -> dict:
+def env(home: Path, monkeypatch, stub_bin) -> dict:
     value = dict(os.environ)
     value["MASORA_HOME"] = str(home)
     value["PYTHONPATH"] = str(REPO_ROOT) + os.pathsep + value.get("PYTHONPATH", "")
+    # the stub `cppgraph` bin dir leads the PATH of BOTH the server process
+    # and the test process (the suite never depends on a real cppgraph)
+    value["PATH"] = f"{stub_bin}{os.pathsep}{value.get('PATH', '')}"
+    monkeypatch.setenv("PATH", value["PATH"])
     monkeypatch.setenv("MASORA_HOME", str(home))
     return value
 
@@ -149,7 +155,7 @@ def server(env):
 
 
 @pytest.fixture
-def code_repo(tmp_path: Path):
+def code_repo(stub_bin, tmp_path: Path):
     repo = tmp_path / "repo"
     (repo / "mongo").mkdir(parents=True)
     (repo / "mongo" / "engine.cpp").write_text(SOURCE, encoding="utf-8")
@@ -161,15 +167,16 @@ def code_repo(tmp_path: Path):
     git(repo, "add", "-A")
     git(repo, "commit", "-m", "src")
     head = git(repo, "rev-parse", "HEAD")
-    write_graph_db(
-        repo / ".cppgraph" / "repo.graph.db",
-        commit=head,
-        symbols={
+    install_stub_graph(
+        stub_bin,
+        repo,
+        head,
+        {
             SYM_A: ("mongo/engine.cpp", 1, 4),
             SYM_B: ("mongo/engine.cpp", 5, 6),
             SYM_C: ("mongo/engine.cpp", 7, 8),
         },
-        calls=[(SYM_A, SYM_B), (SYM_A, SYM_C)],
+        [(SYM_A, SYM_B), (SYM_A, SYM_C)],
     )
     return repo, head
 
@@ -556,15 +563,13 @@ def test_verify_llm_effort_recorded_and_rendered(server, code_repo, base):
     assert status.verification == "verified(llm)"
 
 
-def test_note_behind_head_graph_refuses_and_writes_nothing(server, code_repo, base):
+def test_note_behind_head_graph_refuses_and_writes_nothing(server, code_repo, base, stub_bin):
     repo, _head = code_repo
-    behind = write_graph_db(
-        repo / ".cppgraph" / "behind.graph.db",
-        commit=SHA,
-        symbols={SYM_A: ("mongo/engine.cpp", 1, 4)},
-        calls=[],
-    )
-    os.utime(behind, (2_000_000_000, 2_000_000_000))
+    marker = repo / ".cppgraph" / "behind.graph.db"
+    marker.touch()
+    os.utime(marker, (2_000_000_000, 2_000_000_000))
+    # the newest store is indexed at an old commit — the §5.2 refusal
+    install_stub_cppgraph(stub_bin, fingerprint_doc(repo, SHA, {}, []))
     server.ready()
     text, is_error = server.tool("note", note_args(repo, base))
     assert is_error is True
@@ -605,14 +610,40 @@ def test_note_without_graph_refuses_anchors_but_writes_unanchored(server, tmp_pa
     assert check_base(base).errors == []
 
 
-def test_note_ambiguous_anchor_lists_candidates_and_writes_nothing(server, code_repo, base):
+def test_note_fragment_anchor_resolves_unique_and_ambiguous(server, code_repo, base):
+    """Write-time fragment resolution via `cppgraph find --json`: a unique
+    fragment stores the exact identity; an ambiguous one names the
+    candidates (E-MCP-ANCHOR — the user re-invokes with one, never a
+    guess); a fragment matching nothing is not found."""
     repo, _head = code_repo
     server.ready()
+    text, is_error = server.tool("note", note_args(repo, base, anchors=["tick"]))
+    assert is_error is False, text
+    rel = text.splitlines()[0].removeprefix("wrote ")
+    data = load_frontmatter((base / rel).read_text(encoding="utf-8"), rel)
+    (anchor_row,) = data["anchors"]
+    assert anchor_row["identity"] == SYM_C  # the exact resolved identity
+    assert anchor_row["fingerprint"] is not None
     text, is_error = server.tool("note", note_args(repo, base, anchors=["Engine"]))
     assert is_error is True
     assert "E-MCP-ANCHOR" in text
-    assert SYM_A in text and SYM_B in text
-    assert not list(base.rglob("*.md"))
+    assert SYM_A in text and SYM_B in text  # the candidates are listed
+    assert len(list(base.rglob("*.claim.md"))) == 1  # nothing new written
+    text, is_error = server.tool("note", note_args(repo, base, anchors=["no-such-symbol"]))
+    assert is_error is True
+    assert "E-MCP-ANCHOR" in text and "not found" in text
+
+
+def test_note_leading_dash_anchor_refused_with_the_flag_reason(server, code_repo, base):
+    """A fragment beginning with '-' would parse as a cppgraph FLAG: refused
+    explicitly with the stated reason — never spawned, never 'not found'
+    without a why."""
+    repo, _head = code_repo
+    server.ready()
+    text, is_error = server.tool("note", note_args(repo, base, anchors=["-tick"]))
+    assert is_error is True
+    assert "E-MCP-ANCHOR" in text and "flag" in text
+    assert len(list(base.rglob("*.claim.md"))) == 0
 
 
 def test_note_unknown_anchor_refused(server, code_repo, base):
@@ -621,6 +652,7 @@ def test_note_unknown_anchor_refused(server, code_repo, base):
     text, is_error = server.tool("note", note_args(repo, base, anchors=["no-such-symbol"]))
     assert is_error is True
     assert "E-MCP-ANCHOR" in text and "not found" in text
+
     assert not list(base.rglob("*.md"))
 
 
@@ -915,13 +947,26 @@ def test_verify_wrong_target_kind_is_arg_error(server, code_repo, base):
     assert "E-MCP-ARGS" in text and "claim" in text
 
 
-def test_verify_refuses_changed_fingerprints(server, code_repo, base):
-    repo, _head = code_repo
+def test_verify_refuses_changed_fingerprints(server, code_repo, base, stub_bin):
+    repo, head = code_repo
     server.ready()
     note_text, _ = server.tool("note", note_args(repo, base))
     uid = note_text.splitlines()[1].split()[1]
     (repo / "mongo" / "engine.cpp").write_text(
         SOURCE.replace("    stop();", "    halt();"), encoding="utf-8"
+    )
+    # the graph re-fingerprints the drifted working tree (the stub
+    # recomputes its document from the repo files, like the real command)
+    install_stub_graph(
+        stub_bin,
+        repo,
+        head,
+        {
+            SYM_A: ("mongo/engine.cpp", 1, 4),
+            SYM_B: ("mongo/engine.cpp", 5, 6),
+            SYM_C: ("mongo/engine.cpp", 7, 8),
+        },
+        [(SYM_A, SYM_B), (SYM_A, SYM_C)],
     )
     text, is_error = server.tool(
         "verify", {"id": uid, "evidence": ["x"], "repo_root": str(repo), "base": str(base)}
@@ -1203,12 +1248,24 @@ def test_mcp_search_star_enumerates(server, code_repo, base):
     assert "details: masora explain" in text
 
 
-def test_list_stale_lists_non_current_lineages(server, code_repo, base):
-    repo, _head = code_repo
+def test_list_stale_lists_non_current_lineages(server, code_repo, base, stub_bin):
+    repo, head = code_repo
     server.ready()
     server.tool("note", note_args(repo, base))
     (repo / "mongo" / "engine.cpp").write_text(
         SOURCE.replace("    stop();", "    halt();"), encoding="utf-8"
+    )
+    # the graph re-fingerprints the drifted working tree
+    install_stub_graph(
+        stub_bin,
+        repo,
+        head,
+        {
+            SYM_A: ("mongo/engine.cpp", 1, 4),
+            SYM_B: ("mongo/engine.cpp", 5, 6),
+            SYM_C: ("mongo/engine.cpp", 7, 8),
+        },
+        [(SYM_A, SYM_B), (SYM_A, SYM_C)],
     )
     text, is_error = server.tool("list_stale", {"repo_root": str(repo), "base": str(base)})
     assert is_error is False
@@ -1227,7 +1284,7 @@ def test_list_stale_empty_base(server, code_repo, base):
     assert text == "no stale lineages"
 
 
-def test_list_stale_splits_recheck_from_not_applicable(server, code_repo, base):
+def test_list_stale_splits_recheck_from_not_applicable(server, code_repo, base, stub_bin):
     """§12.16(f)/(g): off-version lineages leave the re-check list for the
     separate 'not applicable here' list (true elsewhere, not actionable
     here); this line's own drift stays re-checkable."""
@@ -1242,10 +1299,11 @@ def test_list_stale_splits_recheck_from_not_applicable(server, code_repo, base):
     git(repo, "add", "mongo/engine.cpp")
     git(repo, "commit", "-m", "feature")
     established = git(repo, "rev-parse", "HEAD")
-    write_graph_db(
-        repo / ".cppgraph" / "repo.graph.db",
-        commit=established,
-        symbols={
+    install_stub_graph(
+        stub_bin,
+        repo,
+        established,
+        {
             SYM_A: ("mongo/engine.cpp", 1, 4),
             SYM_B: ("mongo/engine.cpp", 5, 6),
             SYM_C: ("mongo/engine.cpp", 7, 8),
@@ -1261,10 +1319,11 @@ def test_list_stale_splits_recheck_from_not_applicable(server, code_repo, base):
     git(repo, "add", "mongo/engine.cpp")
     git(repo, "commit", "-m", "diverge")
     diverged = git(repo, "rev-parse", "HEAD")
-    write_graph_db(
-        repo / ".cppgraph" / "repo.graph.db",
-        commit=diverged,
-        symbols={SYM_B: ("mongo/engine.cpp", 1, 2), SYM_C: ("mongo/engine.cpp", 3, 4)},
+    install_stub_graph(
+        stub_bin,
+        repo,
+        diverged,
+        {SYM_B: ("mongo/engine.cpp", 1, 2), SYM_C: ("mongo/engine.cpp", 3, 4)},
     )
     # lineage 2: established on main itself
     note2, _ = server.tool("note", note_args(repo, base, anchors=[SYM_B]))
@@ -1279,10 +1338,11 @@ def test_list_stale_splits_recheck_from_not_applicable(server, code_repo, base):
     git(repo, "add", "mongo/engine.cpp")
     git(repo, "commit", "-m", "drift")
     drift = git(repo, "rev-parse", "HEAD")
-    write_graph_db(
-        repo / ".cppgraph" / "repo.graph.db",
-        commit=drift,
-        symbols={SYM_B: ("mongo/engine.cpp", 1, 3), SYM_C: ("mongo/engine.cpp", 4, 5)},
+    install_stub_graph(
+        stub_bin,
+        repo,
+        drift,
+        {SYM_B: ("mongo/engine.cpp", 1, 3), SYM_C: ("mongo/engine.cpp", 4, 5)},
     )
     text, is_error = server.tool("list_stale", {"repo_root": str(repo), "base": str(base)})
     assert is_error is False
@@ -2108,7 +2168,7 @@ def make_proof_query(
 def test_verify_structural_target_replays_proof_and_records_replay_evidence(
     server, code_repo, base
 ):
-    """A matching graph store: the verify proceeds, the evidence records the
+    """A matching graph: the verify proceeds, the evidence records the
     replay line, and the 'proof not replayed' qualifier is gone."""
     repo, head = code_repo
     server.ready()
@@ -2149,28 +2209,6 @@ def test_verify_structural_replay_mismatch_refuses_and_writes_nothing(server, co
     assert is_error is True
     assert "E-MCP-REPLAY" in text and "mismatch" in text
     assert str([SYM_B]) in text  # the expected-vs-got diff is in the refusal
-    assert not list(base.rglob("*.verify.md"))
-
-
-def test_verify_structural_replay_not_found_refuses(server, code_repo, base):
-    """not_found is definitive too: the queried symbol is absent from the
-    store → refusal, nothing written."""
-    repo, _head = code_repo
-    server.ready()
-    note_text, _ = server.tool(
-        "note",
-        structural_note_args(
-            repo,
-            base,
-            proof_query=make_proof_query(symbol="scip-clang cxx . . mongo/Gone#nope()."),
-        ),
-    )
-    uid = note_text.splitlines()[1].split()[1]
-    text, is_error = server.tool(
-        "verify", {"id": uid, "evidence": ["x"], "repo_root": str(repo), "base": str(base)}
-    )
-    assert is_error is True
-    assert "E-MCP-REPLAY" in text and "not_found" in text
     assert not list(base.rglob("*.verify.md"))
 
 
@@ -2297,69 +2335,27 @@ def test_recheck_structural_mismatch_refuses_verify_and_writes_nothing(server, c
     assert not list(base.rglob("*.verify.md")) and not list(base.rglob("*.doubt.md"))
 
 
-def test_recheck_structural_mismatch_doubt_still_allowed(server, code_repo, base):
-    """On a definitive mismatch the doubt verdict proceeds: a fresh .doubt
-    targeting the displayed version's newest active verify, carrying the
-    mechanical mismatch evidence line."""
-    repo, head = code_repo
-    server.ready()
-    uid = _structural_claim(server, repo, base, proof_query=make_proof_query(value=[SYM_B]))
-    # an active verify first (doubt targets it) — recorded while the graph
-    # store matched the claim's expect (one callee)
-    write_graph_db(
-        repo / ".cppgraph" / "repo.graph.db",
-        commit=head,
-        symbols={
-            SYM_A: ("mongo/engine.cpp", 1, 4),
-            SYM_B: ("mongo/engine.cpp", 5, 6),
-            SYM_C: ("mongo/engine.cpp", 7, 8),
-        },
-        calls=[(SYM_A, SYM_B)],
-    )
-    text, is_error = server.tool(
-        "recheck", {"id": uid, "verdict": "verify", "repo_root": str(repo), "base": str(base)}
-    )
-    assert is_error is False, text
-    verify_id = text.splitlines()[1].split()[1]
-    # now the recorded proof no longer replays (a second callee reappears)
-    write_graph_db(
-        repo / ".cppgraph" / "repo.graph.db",
-        commit=head,
-        symbols={
-            SYM_A: ("mongo/engine.cpp", 1, 4),
-            SYM_B: ("mongo/engine.cpp", 5, 6),
-            SYM_C: ("mongo/engine.cpp", 7, 8),
-        },
-        calls=[(SYM_A, SYM_B), (SYM_A, SYM_C)],
-    )
-    text, is_error = server.tool(
-        "recheck",
-        {
-            "id": uid,
-            "verdict": "doubt",
-            "reason": "The recorded proof no longer replays.",
-            "repo_root": str(repo),
-            "base": str(base),
-        },
-    )
-    assert is_error is False
-    rel = text.splitlines()[0].removeprefix("wrote ")
-    data = load_frontmatter((base / rel).read_text(encoding="utf-8"), rel)
-    assert data["kind"] == "doubt" and data["targets"] == verify_id
-    assert data["reason"] == "The recorded proof no longer replays."
-    assert any("mismatch" in item for item in data["evidence"])
-    assert check_base(base).errors == []
-
-
-def test_recheck_drift_refuses_both_verdicts_and_writes_nothing(server, code_repo, base):
+def test_recheck_drift_refuses_both_verdicts_and_writes_nothing(server, code_repo, base, stub_bin):
     """Fingerprint drift → E-MCP-DRIFT for BOTH verdicts, nothing written
     (owner decision §6.3: the agent decides doubt vs a new claim version
     with the diff in hand, never an auto-doubt)."""
-    repo, _head = code_repo
+    repo, head = code_repo
     server.ready()
     uid = _structural_claim(server, repo, base)
     (repo / "mongo" / "engine.cpp").write_text(
         SOURCE.replace("    stop();", "    halt();"), encoding="utf-8"
+    )
+    # the graph re-fingerprints the drifted working tree
+    install_stub_graph(
+        stub_bin,
+        repo,
+        head,
+        {
+            SYM_A: ("mongo/engine.cpp", 1, 4),
+            SYM_B: ("mongo/engine.cpp", 5, 6),
+            SYM_C: ("mongo/engine.cpp", 7, 8),
+        },
+        [(SYM_A, SYM_B), (SYM_A, SYM_C)],
     )
     for verdict in ("verify", "doubt"):
         args = {
@@ -2408,13 +2404,12 @@ def test_recheck_unsupported_tool_both_verdicts_take_the_two_step(server, code_r
     assert data["kind"] == "doubt" and data["targets"] == verify_id
 
 
-def test_recheck_not_found_refuses_verify_and_writes_nothing(server, code_repo, base):
-    """`not_found` is a DEFINITIVE replay failure (the queried symbol is gone
-    from the graph store): the verify verdict is refused with E-MCP-REPLAY,
-    nothing written; the doubt verdict still proceeds (the cautious direction
-    is always honest) — it targets the verify recorded while the symbol still
-    existed."""
-    repo, _head = code_repo
+def test_recheck_not_found_refuses_verify_and_writes_nothing(server, code_repo, base, stub_bin):
+    """`not_found` is a DEFINITIVE replay failure (the queried symbol is not
+    in the graph): the verify verdict is refused with E-MCP-REPLAY, nothing
+    written; the doubt verdict still proceeds (the cautious direction is
+    always honest)."""
+    repo, head = code_repo
     server.ready()
     uid = _structural_claim(
         server, repo, base, proof_query=make_proof_query(symbol=SYM_B, value=[])
@@ -2432,15 +2427,10 @@ def test_recheck_not_found_refuses_verify_and_writes_nothing(server, code_repo, 
         },
     )
     assert is_error is False
-    # SYM_B is the proof symbol only — the claim's anchor (SYM_A) keeps its
-    # source fingerprint, so removing the symbol is a definitive replay
-    # failure, never drift
-    conn = sqlite3.connect(repo / ".cppgraph" / "repo.graph.db")
-    try:
-        conn.execute("DELETE FROM symbols WHERE symbol = ?", (SYM_B,))
-        conn.commit()
-    finally:
-        conn.close()
+    verify_id = text.splitlines()[1].split()[1]
+    # a re-index dropped SYM_B from the graph — the proof now misses
+    # definitively (a schema:1 miss document, exit 1)
+    install_stub_graph(stub_bin, repo, head, {SYM_A: ("mongo/engine.cpp", 1, 4)}, [])
     text, is_error = server.tool(
         "recheck", {"id": uid, "verdict": "verify", "repo_root": str(repo), "base": str(base)}
     )
@@ -2452,7 +2442,7 @@ def test_recheck_not_found_refuses_verify_and_writes_nothing(server, code_repo, 
         {
             "id": uid,
             "verdict": "doubt",
-            "reason": "The recorded symbol no longer exists.",
+            "reason": "The recorded symbol is gone.",
             "repo_root": str(repo),
             "base": str(base),
         },
@@ -2460,7 +2450,7 @@ def test_recheck_not_found_refuses_verify_and_writes_nothing(server, code_repo, 
     assert is_error is False
     rel = text.splitlines()[0].removeprefix("wrote ")
     data = load_frontmatter((base / rel).read_text(encoding="utf-8"), rel)
-    assert data["kind"] == "doubt"
+    assert data["kind"] == "doubt" and data["targets"] == verify_id
     assert any("not_found" in line for line in data["evidence"])
 
 
@@ -2675,10 +2665,12 @@ def test_recheck_human_source_refused(server, code_repo, base):
     assert "E-MCP-HUMAN" in text
 
 
-def test_recheck_cli_parity_with_the_mcp_tool(server, code_repo, base, monkeypatch, capsys):
+def test_recheck_cli_parity_with_the_mcp_tool(
+    server, code_repo, base, stub_bin, monkeypatch, capsys
+):
     """`masora recheck` is a thin wrapper over the same core as the MCP tool:
     same event bytes, same output shape; a refusal exits 1 and writes nothing."""
-    repo, _head = code_repo
+    repo, head = code_repo
     server.ready()
     uid = _structural_claim(server, repo, base)
     mcp_text, _ = server.tool(
@@ -2709,9 +2701,21 @@ def test_recheck_cli_parity_with_the_mcp_tool(server, code_repo, base, monkeypat
     assert code == 0
     rel = out.splitlines()[1].removeprefix("wrote ")
     assert rel.endswith(".verify.md")
-    # and a refusal path: exit 1, nothing written
+    # and a refusal path: exit 1, nothing written (the graph re-fingerprints
+    # the drifted working tree)
     (repo / "mongo" / "engine.cpp").write_text(
         SOURCE.replace("    stop();", "    halt();"), encoding="utf-8"
+    )
+    install_stub_graph(
+        stub_bin,
+        repo,
+        head,
+        {
+            SYM_A: ("mongo/engine.cpp", 1, 4),
+            SYM_B: ("mongo/engine.cpp", 5, 6),
+            SYM_C: ("mongo/engine.cpp", 7, 8),
+        },
+        [(SYM_A, SYM_B), (SYM_A, SYM_C)],
     )
     code = main(
         [

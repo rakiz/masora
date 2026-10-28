@@ -10,6 +10,44 @@
 
 ### Changed
 
+- **The `code` anchor provider consumes the `cppgraph fingerprints` spawn;
+  the direct graph-store reads are gone** — masora no longer opens
+  `<repo>/.cppgraph/*.graph.db` anywhere (the provider, the staleness axis
+  and the doctor's graph check all go through the spawned command's
+  versioned v1 JSON document: per-symbol `found`/`definition_fingerprint`/
+  `edge_snapshot`, plus `graph_source_commit`/`repo_head`/
+  `graph_behind_head`/`symbol_format`). The store schema (and its
+  `schema_version` meta row) stops being a masora compatibility surface —
+  masora's own gates on it are deleted; `symbol_format` governance rides the
+  contract field instead. The §5.2 behind-HEAD refusal stays masora's
+  decision, fed by the document's provenance fields. The spawn follows the
+  `masora facts` discipline mirrored from the cppgraph side: 2 s wall-clock
+  timeout, stdin detached, process tree killed on timeout, an stdout cap,
+  binary located via PATH; ANY failure (absent binary, non-zero exit,
+  timeout, unparsable output, unknown `contract_version`, a `symbol_format`
+  other than the learned constant) degrades to provider-unavailable —
+  `unknown` anchors via the existing `W-IDX-GRAPH` path, never a guessed
+  value; a mid-build spawn failure re-evaluates the whole build with the
+  code provider disabled. Deliberate surface changes: `masora index` loses
+  the explicit `--cppgraph <db>` flag (the spawn discovers the store itself);
+  `masora facts` behavior is unchanged. Two further capabilities ride the
+  public CLI's `--json` query documents (schema:1): MCP `note` anchors
+  resolve a fragment through `cppgraph find <fragment> --json` (`unique` →
+  the exact identity stored, `multiple` → E-MCP-ANCHOR listing the
+  candidates, `none` → not-found — exact SCIP identities pass through
+  verbatim, never a guess on ambiguity), and structural-proof replay is
+  restored through the mapped query commands (`cppgraph.who_calls` →
+  `callers`, `cppgraph.what_it_calls` → `callees`, both `--json
+  --full-symbols --no-exclude-tests` + a replay-only uncapping limit): the
+  returned identity set is compared against the recorded `expect`
+  (set-equality/count/superset) — match / definitive mismatch (E-MCP-REPLAY
+  refusal, W-REPLAY-MISMATCH warning on check) / unavailable ("proof not
+  replayed" + W-REPLAY for an unmapped tool, a truncated list or a spawn
+  failure — never a guessed match).
+  (masora/providers.py, masora/index.py, masora/mcp.py, masora/explain.py,
+  masora/doctor.py, masora/cli.py, docs/CPPGRAPH_INTEGRATION.md §10a,
+  docs/ARCHITECTURE.md, docs/TROUBLESHOOTING.md, tests/.)
+
 - **Layer-2 format versioning (follow-up to the layer-2 amendment)** — a
   layer-2 event file now carries `format_version: 2` (per-file version,
   layer-1 files stay at `1`, mixed bases allowed, no data migration): the

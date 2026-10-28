@@ -207,15 +207,22 @@ def _resolve_anchors(registry: providers.CppgraphRegistry, refs: list[str]) -> l
     for ref in refs:
         resolution = registry.resolve(ref)
         if resolution is None or resolution.status == "not_found":
+            detail = (
+                f" — {resolution.detail}" if resolution is not None and resolution.detail else ""
+            )
             raise WriteError(
                 Diag(
                     "error",
                     E_MCP_ANCHOR,
-                    f"anchor {ref!r} not found in the graph — nothing is written (FORMAT.md §6)",
+                    f"anchor {ref!r} not found in the graph{detail} — nothing is written"
+                    " (FORMAT.md §6)",
                 )
             )
         if resolution.status == "ambiguous":
             shown = ", ".join(resolution.candidates)
+            total = resolution.candidates_total
+            if total > len(resolution.candidates):
+                shown += f" — first {len(resolution.candidates)} of {total} candidates"
             raise WriteError(
                 Diag(
                     "error",
@@ -610,8 +617,16 @@ def _fresh_anchor_evidence(
     """
     snapshots: dict = {}
     for anchor in claim.anchors:
-        current = registry.fingerprints("code", anchor.identity)
-        snapshot = registry.edges("code", anchor.identity)
+        try:
+            current = registry.fingerprints("code", anchor.identity)
+            snapshot = registry.edges("code", anchor.identity)
+        except providers.ProviderUnavailable as exc:
+            # The spawn broke mid-verify (the probe succeeded): refusing on
+            # E-MCP-DRIFT would misread unavailability as drift; the honest
+            # surface is the provider error (E-MCP-GRAPH, nothing written).
+            raise WriteError(
+                Diag("error", E_MCP_GRAPH, f"{exc} — verify/recheck refuse to guess")
+            ) from None
         if current is None or snapshot is None:
             raise WriteError(
                 Diag(

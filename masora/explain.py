@@ -27,7 +27,7 @@ from .diagnostics import E_EXPLAIN_UNKNOWN, Diag
 from .fold import Event, fold_lineage, resolve_activity
 from .frontmatter import load_frontmatter
 from .index import file_fingerprint_provider
-from .providers import CppgraphRegistry, cppgraph_registry
+from .providers import CppgraphRegistry, ProviderUnavailable, cppgraph_registry
 from .resolve import AnchorData, VersionData, compose_outcomes, resolve_lineage
 from .schema import EventRecord
 
@@ -47,8 +47,9 @@ def explain_lineage(base_dir: Path, lineage_id: str, repo: Path | None = None) -
     nothing is ever written.
 
     An EVENT ULID (a non-lineage id) resolves to the lineage carrying it —
-    the story is the lineage's, never an empty render. The graph registry's
-    sqlite handle is closed when the story is built (M6).
+    the story is the lineage's, never an empty render. The graph registry
+    (its `cppgraph` spawns serve the anchor states) is closed when the story
+    is built (M6).
     """
     pre = check_base(base_dir)
     if pre.errors:
@@ -75,9 +76,32 @@ def explain_lineage(base_dir: Path, lineage_id: str, repo: Path | None = None) -
         # M2: one provider evaluation per anchor across the outcome
         # composition, the resolution and the render's anchor lines.
         fingerprints, edge_snapshots = resolve.memoized(fingerprints, edge_snapshots)
-        return _explain(
-            base_dir, lineage_id, records, repo, fingerprints, edge_snapshots, pre.founder_lineages
-        )
+        try:
+            return _explain(
+                base_dir,
+                lineage_id,
+                records,
+                repo,
+                fingerprints,
+                edge_snapshots,
+                pre.founder_lineages,
+            )
+        except ProviderUnavailable:
+            # The spawn broke mid-story (the probe succeeded): a None
+            # fingerprint would read as not_found and guess `stale` —
+            # re-evaluate with the code provider disabled (`unknown` shadows).
+            fingerprints, edge_snapshots = resolve.memoized(
+                {"file": file_fingerprint_provider(repo)}, {}
+            )
+            return _explain(
+                base_dir,
+                lineage_id,
+                records,
+                repo,
+                fingerprints,
+                edge_snapshots,
+                pre.founder_lineages,
+            )
     finally:
         if registry_repo is not None:
             registry_repo.close()
@@ -193,8 +217,8 @@ def _record_anchors(base_dir: Path, record: EventRecord) -> tuple[AnchorData, ..
 
 
 def _registries(registry, repo: Path | None) -> tuple[dict, dict]:
-    """The fingerprint/edge mappings; the registry handle (with its sqlite
-    connection) is owned and closed by `explain_lineage` (M6)."""
+    """The fingerprint/edge mappings; the registry (its spawn state) is owned
+    and closed by `explain_lineage` (M6)."""
     if repo is None:
         return {}, {}
     return (

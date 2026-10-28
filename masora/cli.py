@@ -396,7 +396,7 @@ def main(argv: list[str] | None = None) -> int:
     index = sub.add_parser(
         "index",
         help="rebuild the SQLite index of a base for one code repo (MASORA_DESIGN.md §6.2, §8)",
-        description="Exit codes: 0 built, 1 errors, 2 built with warnings. Full rebuild only — the index is disposable (drop + recreate), tombstoned lineages are excluded. The default registry ships the `file` anchor provider plus the `code` provider over a cppgraph graph store (auto-discovered at <repo>/.cppgraph, newest graph.db); `--cppgraph` points elsewhere, `--no-cppgraph` forces file-only (code anchors report unknown).",
+        description="Exit codes: 0 built, 1 errors, 2 built with warnings. Full rebuild only — the index is disposable (drop + recreate), tombstoned lineages are excluded. The default registry ships the `file` anchor provider plus the `code` provider over the `cppgraph fingerprints` spawn (the newest <repo>/.cppgraph store, served through its versioned contract); `--no-cppgraph` forces file-only (code anchors report unknown).",
     )
     index.add_argument(
         "base_dir",
@@ -413,16 +413,9 @@ def main(argv: list[str] | None = None) -> int:
         help="path to the code repo checkout the fingerprints are computed against (default: current directory)",
     )
     index.add_argument(
-        "--cppgraph",
-        type=Path,
-        default=None,
-        metavar="DB",
-        help="explicit cppgraph graph.db to fingerprint code anchors against (default: newest <repo>/.cppgraph/*.graph.db)",
-    )
-    index.add_argument(
         "--no-cppgraph",
         action="store_true",
-        help="force file-only indexing: code anchors report unknown even when a graph store exists",
+        help="force file-only indexing: code anchors report unknown even when cppgraph is installed",
     )
     search = sub.add_parser(
         "search",
@@ -773,7 +766,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "doctor":
         return run_doctor()
     if args.command == "index":
-        return _run_index(args.base_dir, args.repo, args.cppgraph, args.no_cppgraph)
+        return _run_index(args.base_dir, args.repo, args.no_cppgraph)
     if args.command == "search":
         return _run_search(
             args.base_dir,
@@ -912,13 +905,13 @@ def _print_envelope(envelope: dict, replay_ran: bool = False) -> None:
         print(f"  proof replay: {envelope['proof_replay']}{suffix}")
 
 
-def _run_index(base_dir: Path, repo: Path, cppgraph: Path | None, no_cppgraph: bool) -> int:
+def _run_index(base_dir: Path, repo: Path, no_cppgraph: bool) -> int:
     print(f"masora index {base_dir}")
     if not base_dir.is_dir():
         print(f"masora index: base directory does not exist: {base_dir}", file=sys.stderr)
         return 1
     try:
-        result = build_index(base_dir, repo, cppgraph=cppgraph, no_cppgraph=no_cppgraph)
+        result = build_index(base_dir, repo, no_cppgraph=no_cppgraph)
     except IndexingError as exc:
         print(f"  {exc.diag.render()}")
         print("FAILED: 1 error(s)")

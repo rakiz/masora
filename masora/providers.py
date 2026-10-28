@@ -1,66 +1,113 @@
-"""`code` anchor provider over a cppgraph graph store (FORMAT.md §4; MASORA_DESIGN.md §5.2, §5.4, §11, §12.4).
+"""`code` anchor provider over the public `cppgraph` CLI spawn (FORMAT.md §4;
+MASORA_DESIGN.md §5.2, §5.4, §11, §12.4).
 
-Reads the cppgraph SQLite index (`<repo>/.cppgraph/*.graph.db`, store schema
-v5: `files`/`symbols`/`edges`/`meta`) read-only. The store schema-version gate
-accepts ONLY the exact version `SCHEMA_VERSION` the reader was learned
-against — missing, unparsable, older or newer rows make the store unavailable
-(`unknown` shadows + `W-IDX-GRAPH` naming the seen version, §6.2). The anchor
-identity is the SCIP
-symbol string exactly as FORMAT.md records it (opaque-but-structured): matched
-verbatim against `symbols.symbol`, never decomposed. Fingerprints per §5.2/§5.4:
-definition = sha256 of the whitespace/comment-normalized source of the
-definition range (`symbols.line`..`symbols.end_line` inclusive, 0-indexed; a
-graph without body extents — stock binary, no `end_line` — hashes the single
-definition line), edge set = sha256 of the sorted callee SCIP strings from
-`calls` edges only. Neighbour snapshot per §12.4: 1-hop callers ∪ callees,
-identity → that neighbour's edge-set hash.
+Three spawn surfaces, all versioned JSON documents on stdout, all never
+touching `<repo>/.cppgraph/*.graph.db` (masora locates the store by name
+only — the contract documents are the only surface):
 
-Graph-behind-HEAD policy (§5.2 — the tool refuses fingerprints from a graph
-behind HEAD): availability is decided once per index build in
-`cppgraph_registry`, for ALL code anchors — the graph's recorded
-`source_commit` must equal the `--repo` git HEAD. Not per-anchor, because the
-registry contract has no per-anchor availability channel (a callable returning
-None means `not_found`, which would guess `stale` instead of shadowing with
-`unknown`) and §5.2 refuses a stale graph wholesale: re-index with cppgraph.
+- `cppgraph fingerprints --repo <path> [--symbol <scip> ...]` (contract v1,
+  cppgraph's masora_integration.md §2): the store provenance
+  (`graph_source_commit`, `symbol_format`), the checkout's `repo_head`,
+  `graph_behind_head`, and per queried symbol: `found`,
+  `definition_fingerprint` and `edge_snapshot` (`edges` + 1-hop
+  `neighbours`). The anchor identity is the SCIP symbol string exactly as
+  FORMAT.md records it (opaque-but-structured), matched verbatim by
+  cppgraph, never decomposed.
+- `cppgraph find <query> --json` (schema:1): write-time anchor resolution of
+  a fragment — `match_state: none | unique | multiple` with the exact
+  `unique_symbol` / flat exact-identity `candidates`.
+- `cppgraph callers|callees <symbol> --json --full-symbols` (schema:1):
+  structural-proof replay — the bounded caller/callee identity lists the
+  recorded `proof_query` is compared against (test callers INCLUDED, raw
+  edge universe: `--no-exclude-tests` + a replay-only limit bound, with
+  `truncated` failing closed).
+
+Spawn discipline (mirroring what cppgraph itself applies to `masora facts`):
+2 s wall-clock timeout, stdin detached, the process TREE killed on timeout,
+an stdout cap, the binary located via PATH. ANY failure — absent binary,
+non-zero exit, timeout, stdout overflow, unparsable JSON, a shape violation,
+or an unknown `contract_version`/`symbol_format` — degrades to "provider
+unavailable" (`unknown` shadows the resolution, the `W-IDX-GRAPH` path,
+§6.2): NEVER a guessed value, NEVER an error surfaced past
+`cppgraph_registry`. A per-identity failure after a successful registry
+probe raises `ProviderUnavailable` so callers can re-evaluate with the code
+provider disabled — a None return would mean `not_found` and guess `stale`.
+
+Graph-not-current policy (§5.2 — the tool refuses fingerprints from a graph
+not at HEAD): availability is decided once at registry construction, for ALL
+code anchors — the document's `graph_source_commit` must equal its
+`repo_head` (both supplied by the command; masora keeps the decision). Not
+per-anchor, because the registry contract has no per-anchor availability
+channel and §5.2 refuses a stale graph wholesale: re-index with cppgraph.
 """
 
 from __future__ import annotations
 
-import hashlib
-import sqlite3
+import json
+import os
+import shutil
+import signal
+import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import quote
 
-from .index import normalize_source
 from .sync import git_env, run_git
 
-SCHEMA_VERSION = 5
+CONTRACT_VERSION = 1
 # The symbol-identity format is the spine of the masora<->cppgraph coupling:
 # anchors embed these strings verbatim into the base's event files, which
-# outlive any graph rebuild, so the format is versioned exactly like the store
-# schema. Format 1 = the legacy format (every store predating the meta row).
+# outlive any graph rebuild. The format version rides the contract document
+# (`symbol_format`); a document carrying anything but the learned constant is
+# refused (fail-closed, same governance rule as before the spawn).
 SYMBOL_FORMAT = 1
+FINGERPRINT_TIMEOUT_S = 2.0
+STDOUT_CAP_BYTES = 1_000_000
+# The `--json` query documents (find/callers/callees): one schema per
+# command, versioned independently; masora pins schema 1.
+JSON_SCHEMA = 1
+# The replay passes a huge explicit limit so the identity list is complete
+# (the old store read was uncapped); a document that reports `truncated`
+# anyway fails closed — a set comparison over a partial list would guess.
+REPLAY_LIMIT = 100_000
+# The replayed tool → public `--json` query command mapping. A stored
+# proof_query naming a tool outside this map replays as `unavailable` with a
+# stated reason — never improvised.
+REPLAY_COMMANDS = {"cppgraph.who_calls": "callers", "cppgraph.what_it_calls": "callees"}
+# The ambiguous-candidates cap for fragment resolution (the user disambiguates
+# with one exact identity — FORMAT.md §6).
 RESOLVE_CAP = 8
-_LIKE_ESCAPES = str.maketrans({"\\": "\\\\", "%": "\\%", "_": "\\_"})
+
+
+class ProviderUnavailable(RuntimeError):
+    """The `cppgraph fingerprints` spawn could not serve an honest document
+    (absent binary, non-zero exit, timeout, unparsable/shape-violating
+    output, unknown contract). Registry construction degrades it to
+    unavailability; a per-identity failure after a successful probe
+    propagates so callers re-evaluate with `unknown` instead of guessing."""
 
 
 @dataclass(frozen=True)
 class Resolution:
-    """`resolve(ref)` outcome (MASORA_DESIGN.md §11): resolved | ambiguous | not_found."""
+    """`resolve(ref)` outcome (MASORA_DESIGN.md §11): resolved | ambiguous |
+    not_found.
+
+    An exact SCIP identity passes through verbatim (no spawn); a fragment
+    resolves through `cppgraph find --json`: `unique` → the exact
+    `unique_symbol` identity, `multiple` → ambiguous with the candidate
+    exact identities (capped, the user re-invokes with one), `none` →
+    not_found. None when the registry is unavailable.
+    """
 
     status: str
     identity: str | None = None
     candidates: tuple[str, ...] = ()
-
-
-# The v1 replay whitelist (DESIGN-replay-recheck-same-as.md §2.3): named after
-# cppgraph's REAL read-only surface. `find`-style lookups are capped and can be
-# ambiguous above the resolve cap, so they are not replayable; a stored
-# `proof_query.tool` outside this set reports `unsupported` and flows through
-# the honest two-step, never a refusal.
-REPLAY_TOOLS = frozenset({"cppgraph.who_calls", "cppgraph.what_it_calls"})
+    # The full candidate count when ambiguous (the displayed list is capped
+    # at RESOLVE_CAP — the caller reports the cut, every cap is reported).
+    candidates_total: int = 0
+    # Why a resolution failed (a leading-dash fragment, an unparsable
+    # document) — surfaced with the error, never a bare "not found".
+    detail: str | None = None
 
 
 @dataclass(frozen=True)
@@ -68,25 +115,15 @@ class ReplayResult:
     """`replay(tool, args, expect)` outcome (DESIGN-replay-recheck-same-as.md §2.3).
 
     `result` is the normalized result set (exact SCIP symbol strings, set
-    semantics), present whenever the query actually evaluated over a
-    discovered store — None for `unavailable`/`unsupported`/`not_found`.
+    semantics) — present for `match`/`mismatch`, None for
+    `unavailable`/`not_found`. `detail` states WHY a replay could not
+    evaluate (unmapped tool, truncated list, spawn failure) — the
+    W-REPLAY wording, never a guessed match.
     """
 
-    outcome: str  # match | mismatch | not_found | unavailable | unsupported
+    outcome: str  # match | mismatch | not_found | unavailable
     result: frozenset[str] | None = None
-
-
-@dataclass(frozen=True)
-class GraphHandle:
-    """Read-only handle over one graph.db: provenance + provenance meta."""
-
-    db: Path
-    conn: sqlite3.Connection
-    meta: dict[str, str]
-
-    @property
-    def source_commit(self) -> str | None:
-        return self.meta.get("source_commit") or None
+    detail: str | None = None
 
 
 @dataclass(frozen=True)
@@ -103,262 +140,138 @@ class CppgraphRegistry:
     db: Path | None
     graph_commit: str | None
     reason: str | None
-    _handle: GraphHandle | None = None
+    # The per-identity document lookup (spawn + cache), present exactly when
+    # the registry is available; `resolve` routes through it.
+    _lookup: Callable[[str], dict | None] | None = None
 
     @property
     def available(self) -> bool:
         return self.fingerprints is not None
 
     def resolve(self, ref: str) -> Resolution | None:
-        """§11 `resolve(ref)`: exact SCIP symbol match, else case-insensitive substring.
+        """§11 `resolve(ref)` (MASORA_DESIGN.md §11): an exact SCIP identity
+        passes through verbatim (no spawn — the fingerprints query verifies
+        it); a fragment resolves through `cppgraph find --json`:
+        `unique` → the exact identity, `multiple` → ambiguous with the
+        candidate exact identities (the user re-invokes with one, FORMAT.md
+        §6 — never a guess), `none` → not_found.
 
-        None when the registry is unavailable; `not_found` when no symbol
-        matches; `ambiguous` with the candidate exact identities when several
-        do (FORMAT.md §6: the note writes nothing and re-invokes with one).
+        None when the registry is unavailable (a spawn failure included —
+        the caller reports an unresolvable anchor, never a guessed one).
         """
-        if self._handle is None:
+        if self._lookup is None:
             return None
-        return resolve_identity(self._handle, ref)
+        if _is_exact_identity(ref):
+            return Resolution("resolved", ref)
+        if ref.startswith("-"):
+            # a leading dash would parse as a FLAG in cppgraph's argparse —
+            # refuse the fragment explicitly instead of spawning it
+            return Resolution(
+                "not_found",
+                detail=f"{ref!r} starts with '-' and would parse as a command flag —"
+                " pass the exact SCIP identity or a name fragment without a leading dash",
+            )
+        try:
+            doc = _spawn_json(["find", ref])
+        except ProviderUnavailable:
+            return None
+        state = doc.get("match_state")
+        if state == "unique" and isinstance(doc.get("unique_symbol"), str):
+            return Resolution("resolved", doc["unique_symbol"])
+        if state == "multiple":
+            all_candidates = [c for c in doc.get("candidates", []) if isinstance(c, str)]
+            total = len(all_candidates)
+            return Resolution(
+                "ambiguous",
+                candidates=tuple(all_candidates[:RESOLVE_CAP]),
+                candidates_total=total,
+            )
+        return Resolution("not_found", detail=_resolution_detail(doc))
 
     def replay(self, tool: str, args: dict, expect: dict) -> ReplayResult:
-        """§11 `replay(tool, args, expect)` for structural proof queries (DESIGN-replay-recheck-same-as.md §2.3).
+        """§11 `replay(tool, args, expect)` (DESIGN-replay-recheck-same-as.md §2.3).
 
-        Reads the graph store DIRECTLY — uncapped, test callers included — so
-        the replayed result covers the same edge universe the fingerprints
-        hash. Gated on `available`, not on the raw handle, so replay inherits
-        the behind-HEAD refusal exactly like fingerprints (§5.2 freshness
-        discipline): a found-but-stale store reports `unavailable`, never a
-        stale answer. `not_found` when the queried symbol is absent from the
-        store (a definitive failure at verify time); `unsupported` for a
-        registered prefix whose query this provider does not implement;
-        `unavailable` when no graph store is open. Comparison per FORMAT.md
-        §4 `expect.op`.
-        """
-        if not self.available:
-            return ReplayResult("unavailable")
-        if tool not in REPLAY_TOOLS:
-            return ReplayResult("unsupported")
+        Spawns the mapped PUBLIC query command (`cppgraph.who_calls` →
+        `callers`, `cppgraph.what_it_calls` → `callees`, both `--json
+        --full-symbols --no-exclude-tests` and a replay-only uncapping
+        limit — the raw edge universe the fingerprints hash, test callers
+        included) and compares the returned identity set against `expect`
+        (FORMAT.md §4 `expect.op`). A tool with no public `--json` mapping,
+        a visibly truncated list, or a spawn failure is `unavailable` with
+        a stated reason; an unknown symbol is the definitive `not_found`.
+        Gated on the registry's availability, so replay inherits the
+        behind-HEAD refusal exactly like fingerprints (§5.2)."""
+        if self._lookup is None:
+            return ReplayResult(
+                "unavailable", detail=self.reason or "the graph provider is unavailable for replay"
+            )
+        command = REPLAY_COMMANDS.get(tool)
+        if command is None:
+            return ReplayResult(
+                "unavailable",
+                detail=f"{tool!r} has no public cppgraph --json mapping this replay"
+                " can use (honest two-step)",
+            )
         symbol = args.get("symbol")
         if not isinstance(symbol, str) or not symbol:
-            return ReplayResult("unsupported")
-        row = self._handle.conn.execute(
-            "SELECT id FROM symbols WHERE symbol = ?", (symbol,)
-        ).fetchone()
-        if row is None:
+            return ReplayResult("unavailable", detail=f"{tool!r} proof_query carries no symbol")
+        try:
+            doc = _spawn_json(
+                [
+                    command,
+                    symbol,
+                    "--json",
+                    "--full-symbols",
+                    "--no-exclude-tests",
+                    "--limit",
+                    str(REPLAY_LIMIT),
+                ],
+            )
+        except ProviderUnavailable as exc:
+            return ReplayResult("unavailable", detail=str(exc))
+        if "ambiguous" in doc:
+            # an ambiguous name reaching the replay: the proof_query must
+            # name an exact identity — an ambiguity is not a miss (never
+            # map it to the definitive not_found)
+            return ReplayResult(
+                "unavailable",
+                detail="the replay symbol is ambiguous in the graph — a proof_query"
+                " must carry the exact SCIP identity",
+            )
+        if "error" in doc:
             return ReplayResult("not_found")
-        if tool == "cppgraph.who_calls":
-            result = callers_of(self._handle, row[0])
-        else:
-            result = callees_of(self._handle, row[0])
+        rows = doc.get(command)
+        if not isinstance(rows, list):
+            return ReplayResult(
+                "unavailable",
+                detail=f"the {command} --json document carries no {command} list",
+            )
+        if doc.get("truncated") is True:
+            return ReplayResult(
+                "unavailable",
+                detail=f"the {command} result is truncated — the set comparison"
+                " would be partial; raise nothing, re-index or narrow the proof",
+            )
+        result = frozenset(
+            row["symbol"]
+            for row in rows
+            if isinstance(row, dict) and isinstance(row.get("symbol"), str)
+        )
         if expect_holds(expect, result):
             return ReplayResult("match", result)
         return ReplayResult("mismatch", result)
 
     def close(self) -> None:
-        if self._handle is not None:
-            self._handle.conn.close()
+        """Interface compatibility: the spawn holds no persistent handle."""
 
 
-def discover_graph_db(repo: Path) -> Path | None:
-    """Newest `*.graph.db` under `<repo>/.cppgraph/` (cppgraph's newest-wins rule).
-
-    The repo directory itself is the anchor — never a parent walk — so a
-    foreign graph cannot answer for this checkout.
-    """
-    cpg = repo / ".cppgraph"
-    if not cpg.is_dir():
-        return None
-    graphs = sorted(cpg.glob("*.graph.db"), key=lambda p: p.stat().st_mtime, reverse=True)
-    return graphs[0] if graphs else None
-
-
-def repo_head(repo: Path) -> str | None:
-    """`git rev-parse HEAD` over the sanitized git environment; None when not
-    a checkout, git is missing, or the spawn times out (M4)."""
-    proc = run_git(
-        ["git", "-C", str(repo), "rev-parse", "HEAD"],
-        capture_output=True,
-        text=True,
-        env=git_env(),
-    )
-    return proc.stdout.strip() if proc is not None and proc.returncode == 0 else None
-
-
-def open_graph(db: Path) -> GraphHandle | None:
-    """Read-only handle, or None when the file is not a usable cppgraph store.
-
-    Compatibility wrapper over `_open_graph`: usable = readable as SQLite,
-    carrying `symbols(symbol, file_id, line)`, `edges(kind, src_id, dst_id)`
-    and `meta`, with a `schema_version` meta row exactly equal to
-    SCHEMA_VERSION (see the gate there). `end_line` predates v3 and reads as
-    NULL there (no body extent).
-    """
-    handle, _reason = _open_graph(db)
-    return handle
-
-
-def _open_graph(db: Path) -> tuple[GraphHandle | None, str | None]:
-    """Handle + refusal reason (None handle = unusable; None reason = silent).
-
-    Schema-version gate: ONLY the exact version this reader was learned
-    against (`SCHEMA_VERSION`) is accepted — a missing, unparsable, older or
-    newer row all refuse, each with a reason naming the seen version (an old
-    reader must not misread another format, mirroring cppgraph's own
-    `GraphStore._check_schema_compat`). The caller turns the reason into
-    `W-IDX-GRAPH` / unavailability; nothing is ever guessed.
-    """
-    try:
-        conn = sqlite3.connect(f"file:{quote(str(db))}?mode=ro", uri=True)
-    except sqlite3.Error:
-        return None, None
-    try:
-        meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
-        conn.execute("SELECT symbol, file_id, line FROM symbols LIMIT 1").fetchone()
-        conn.execute("SELECT kind, src_id, dst_id FROM edges LIMIT 1").fetchone()
-    except sqlite3.Error:
-        conn.close()
-        return None, None
-    raw = meta.get("schema_version")
-    if raw is None:
-        conn.close()
-        return None, (
-            f"{db} carries no schema_version meta row (this build reads store schema"
-            f" {SCHEMA_VERSION} exactly) — re-index with cppgraph; code anchors report unknown"
-        )
-    try:
-        version = int(raw)
-    except ValueError:
-        conn.close()
-        return None, (
-            f"{db} has an unparsable schema_version {raw!r} (this build reads store schema"
-            f" {SCHEMA_VERSION} exactly) — re-index with cppgraph; code anchors report unknown"
-        )
-    if version != SCHEMA_VERSION:
-        conn.close()
-        direction = "newer" if version > SCHEMA_VERSION else "older"
-        return None, (
-            f"{db} was built by a {direction} cppgraph (store schema_version {version}, this"
-            f" build reads schema {SCHEMA_VERSION} exactly) — re-index with cppgraph;"
-            " code anchors report unknown"
-        )
-    # Symbol-identity format gate: the anchor identities embedded in the
-    # base's event files are matched verbatim against `symbols.symbol`, so a
-    # format this reader was not learned against must not pass silently. A
-    # missing row is a legacy store — always format 1 (existing graphs in the
-    # wild carry no such row and must keep reading).
-    raw_format = meta.get("symbol_format")
-    if raw_format is not None:
-        try:
-            seen_format = int(raw_format)
-        except ValueError:
-            conn.close()
-            return None, (
-                f"{db} has an unparsable symbol_format {raw_format!r} (this build reads symbol"
-                f" format {SYMBOL_FORMAT} exactly) — re-index with cppgraph; code anchors"
-                " report unknown"
-            )
-        if seen_format != SYMBOL_FORMAT:
-            conn.close()
-            direction = "newer" if seen_format > SYMBOL_FORMAT else "older"
-            return None, (
-                f"{db} was built with a {direction} symbol format (store symbol_format"
-                f" {seen_format}, this build reads format {SYMBOL_FORMAT} exactly) —"
-                " re-index with cppgraph; code anchors report unknown"
-            )
-    return GraphHandle(db=db, conn=conn, meta=meta), None
-
-
-def cppgraph_registry(
-    repo: Path, *, cppgraph: Path | None = None, no_cppgraph: bool = False
-) -> CppgraphRegistry:
-    """The default `code` entries for both provider registries (MASORA_DESIGN.md §5.2, §6.2).
-
-    `cppgraph` points at an explicit graph.db (the CLI `--cppgraph` flag),
-    None auto-discovers `<repo>/.cppgraph/*.graph.db`; `no_cppgraph` forces
-    file-only. Unavailable with a stated `reason` when a found or explicitly
-    given store is unusable or its indexed commit does not match the repo HEAD
-    (§5.2: re-index first → `unknown` shadows); a missing store and
-    `no_cppgraph` are silent (cppgraph is optional).
-    """
-    if no_cppgraph:
-        return CppgraphRegistry(None, None, None, None, None)
-    db = cppgraph if cppgraph is not None else discover_graph_db(repo)
-    if db is None:
-        return CppgraphRegistry(None, None, None, None, None)
-    if not db.is_file():
-        return CppgraphRegistry(None, None, None, None, f"--cppgraph path is not a file: {db}")
-    handle, version_reason = _open_graph(db)
-    if handle is None:
-        return CppgraphRegistry(
-            None,
-            None,
-            None,
-            None,
-            version_reason
-            or f"{db} is not a readable cppgraph store (unreadable, or built by a newer cppgraph)",
-        )
-    commit = handle.source_commit
-    head = repo_head(repo)
-    if commit is None or head is None:
-        return CppgraphRegistry(
-            None,
-            None,
-            db,
-            commit,
-            f"cannot verify {db} is current (indexed commit: {commit or 'none'},"
-            f" HEAD: {head or 'none'}) — code anchors report unknown",
-            handle,
-        )
-    if commit != head:
-        return CppgraphRegistry(
-            None,
-            None,
-            db,
-            commit,
-            f"{db} was indexed at {commit[:12]} but HEAD is {head[:12]}"
-            " — re-index with cppgraph; code anchors report unknown (MASORA_DESIGN.md §5.2)",
-            handle,
-        )
-    root = repo.resolve()
-
-    def fingerprint(kind: str, identity: str) -> str | None:
-        if kind != "code":
-            return None
-        return definition_fingerprint(handle, root, identity)
-
-    def edge_snapshot(kind: str, identity: str) -> dict | None:
-        if kind != "code":
-            return None
-        return edge_snapshot_of(handle, identity)
-
-    return CppgraphRegistry(fingerprint, edge_snapshot, db, commit, None, handle)
-
-
-def _calls_neighbours(handle: GraphHandle, symbol_id: int, *, incoming: bool) -> frozenset[str]:
-    """Distinct SCIP strings on the other end of the symbol's `calls` edges.
-
-    `incoming=True` (who_calls) yields the CALLERS (`dst_id = symbol`, other
-    ends are `src_id`); `incoming=False` (what_it_calls) yields the CALLEES —
-    the same sorted callee universe `_edge_set_hash` hashes. Direct store read:
-    no cap, no test filtering, no default limit.
-    """
-    other, column = ("src_id", "dst_id") if incoming else ("dst_id", "src_id")
-    rows = handle.conn.execute(
-        f"SELECT DISTINCT s.symbol FROM edges e JOIN symbols s ON s.id = e.{other}"
-        f" WHERE e.kind = 'calls' AND e.{column} = ?",
-        (symbol_id,),
-    ).fetchall()
-    return frozenset(row[0] for row in rows)
-
-
-def callers_of(handle: GraphHandle, symbol_id: int) -> frozenset[str]:
-    """`cppgraph.who_calls` normalizer: the set of caller SCIP strings (§2.3)."""
-    return _calls_neighbours(handle, symbol_id, incoming=True)
-
-
-def callees_of(handle: GraphHandle, symbol_id: int) -> frozenset[str]:
-    """`cppgraph.what_it_calls` normalizer: the set of callee SCIP strings (§2.3)."""
-    return _calls_neighbours(handle, symbol_id, incoming=False)
+def _is_exact_identity(ref: str) -> bool:
+    """True when `ref` IS an exact SCIP identity — it carries the SCIP
+    scheme prefix (`scip-clang …`), the form FORMAT.md records. Such a ref
+    skips fragment resolution and is matched verbatim by the fingerprints
+    spawn; a bare fragment (`tick`, `Engine#start`) goes through
+    `cppgraph find`."""
+    return ref.startswith("scip")
 
 
 def expect_holds(expect: dict, result: frozenset[str]) -> bool:
@@ -379,99 +292,302 @@ def expect_holds(expect: dict, result: frozenset[str]) -> bool:
     return False
 
 
-def resolve_identity(handle: GraphHandle, ref: str) -> Resolution:
-    """Symbol resolution over the graph store (MASORA_DESIGN.md §11 `resolve`).
+def _lookup_factory(repo: Path) -> Callable[[str], dict | None]:
+    """The per-identity document lookup: spawn on first use, cache per
+    identity (a registry serves one identity from ONE batched document —
+    `fingerprints` and `edges` share the cached entry). Raises
+    `ProviderUnavailable` when the spawn cannot answer honestly; returns
+    None only when the document definitively reports `found: false`."""
+    cache: dict[str, dict | None] = {}
 
-    Exact `symbols.symbol` match first; otherwise a case-insensitive substring
-    search (LIKE wildcards escaped), deterministic by symbol order: a single
-    candidate resolves, several are ambiguous (candidates capped at
-    RESOLVE_CAP), none is not_found.
+    def lookup(identity: str) -> dict | None:
+        if identity in cache:
+            return cache[identity]
+        doc = _spawn_document(repo, [identity], FINGERPRINT_TIMEOUT_S)
+        entry = next((e for e in doc["symbols"] if e.get("symbol") == identity), None)
+        result = entry if entry is not None and entry.get("found") is True else None
+        cache[identity] = result
+        return result
+
+    return lookup
+
+
+def _spawn_document(repo: Path, symbols: list[str], timeout: float) -> dict:
+    """Run `cppgraph fingerprints` and return the validated document.
+
+    Every failure mode raises `ProviderUnavailable` (fail-closed): the
+    binary absent from PATH, a non-zero exit (the command prints NOTHING on
+    stdout then — masora_integration.md §3), the timeout (the process TREE
+    is killed: the child runs in its own session/group), stdout beyond
+    `STDOUT_CAP_BYTES`, unparsable JSON, or any contract-shape violation.
     """
-    row = handle.conn.execute("SELECT symbol FROM symbols WHERE symbol = ?", (ref,)).fetchone()
-    if row is not None:
-        return Resolution("resolved", row[0])
-    pattern = f"%{ref.translate(_LIKE_ESCAPES)}%"
-    rows = handle.conn.execute(
-        "SELECT symbol FROM symbols WHERE symbol LIKE ? ESCAPE '\\' ORDER BY symbol LIMIT ?",
-        (pattern, RESOLVE_CAP + 1),
-    ).fetchall()
-    if not rows:
-        return Resolution("not_found")
-    if len(rows) > RESOLVE_CAP:
-        return Resolution("ambiguous", candidates=tuple(r[0] for r in rows[:RESOLVE_CAP]))
-    if len(rows) == 1:
-        return Resolution("resolved", rows[0][0])
-    return Resolution("ambiguous", candidates=tuple(r[0] for r in rows))
-
-
-def definition_fingerprint(handle: GraphHandle, root: Path, identity: str) -> str | None:
-    """sha256 of the normalized definition-range source (MASORA_DESIGN.md §5.4).
-
-    The range is `symbols.line`..`symbols.end_line` inclusive (0-indexed); a
-    stock graph without body extents hashes the definition line alone. A symbol
-    missing from the graph, or a definition whose file is missing/escaping the
-    checkout, is None (`not_found` — fails to match, §6.2).
-    """
-    row = handle.conn.execute(
-        "SELECT s.line, s.end_line, f.path"
-        " FROM symbols s LEFT JOIN files f ON f.id = s.file_id"
-        " WHERE s.symbol = ?",
-        (identity,),
-    ).fetchone()
-    if row is None:
-        return None
-    line, end_line, rel = row
-    if line is None or rel is None:
-        return None
-    path = (root / rel).resolve()
-    if not path.is_relative_to(root) or not path.is_file():
-        return None
+    stdout, stderr, returncode = _run_cppgraph(
+        ["fingerprints", "--repo", str(repo)]
+        + [flag for symbol in symbols for flag in ("--symbol", symbol)],
+        timeout,
+    )
+    if returncode != 0:
+        tail = (stderr or "").strip().splitlines()[-1] if (stderr or "").strip() else ""
+        raise ProviderUnavailable(
+            f"cppgraph fingerprints exited {returncode}" + (f": {tail}" if tail else "")
+        )
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeDecodeError):
+        document = json.loads(stdout)
+    except json.JSONDecodeError as exc:
+        raise ProviderUnavailable(f"unparsable JSON from cppgraph fingerprints: {exc}") from None
+    _validate_document(document)
+    return document
+
+
+def _spawn_json(args: list[str], timeout: float = FINGERPRINT_TIMEOUT_S) -> dict:
+    """Run a `cppgraph <command> --json` query and return the schema:1 document.
+
+    The query-command discipline (CLI_REFERENCE `--json` section): stdout
+    only; exit 0 = an answering document, exit 1 = a query-level MISS that
+    is STILL a schema:1 document (unknown symbol, `match_state: "none"` —
+    the caller reads the answer from the JSON, not the exit code); any other
+    non-zero exit (an infrastructure error: missing graph, unknown flag)
+    prints nothing on stdout and is provider-unavailable. Same fail-closed
+    treatment for the timeout, the stdout cap, unparsable JSON and a wrong
+    `schema`."""
+    stdout, _stderr, returncode = _run_cppgraph([*args, "--json"], timeout)
+    try:
+        document = json.loads(stdout)
+    except json.JSONDecodeError as exc:
+        raise ProviderUnavailable(f"unparsable JSON from cppgraph {args[0]}: {exc}") from None
+    if _strict_int(document.get("schema") if isinstance(document, dict) else None) != JSON_SCHEMA:
+        raise ProviderUnavailable(
+            f"cppgraph {args[0]} document carries"
+            f" schema {document.get('schema')!r} (this build reads schema"
+            f" {JSON_SCHEMA} exactly)"
+        )
+    if returncode not in (0, 1):
+        raise ProviderUnavailable(f"cppgraph {args[0]} exited {returncode} with a document")
+    return document
+
+
+def _run_cppgraph(args: list[str], timeout: float) -> tuple[str, str | None, int]:
+    """The shared spawn: `cppgraph <args>` with the hygiene discipline —
+    stdin detached, own session (the TREE is killed on timeout), stdout cap,
+    binary via PATH. Returns (stdout, stderr, returncode); every budget or
+    binary failure raises `ProviderUnavailable`."""
+    binary = shutil.which("cppgraph")
+    if binary is None:
+        raise ProviderUnavailable("the cppgraph binary is not on PATH")
+    try:
+        proc = subprocess.Popen(
+            [binary, *args],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        # exec failure (binary found but not executable, ENOEMEM, …) is a
+        # provider failure, never a raw crash
+        raise ProviderUnavailable(f"cppgraph {args[0]} cannot be executed: {exc}") from None
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_tree(proc)
+        raise ProviderUnavailable(
+            f"cppgraph {args[0]} timed out after {timeout:g}s — process tree killed"
+        ) from None
+    # POST-HOC CAP: communicate() has already read the pipe into memory, so
+    # the cap bounds what is PARSED, not what is read — bounding the read
+    # itself needs incremental pipe draining that stdlib subprocess does not
+    # give alongside communicate's timeout semantics. The documents are
+    # bounded in practice (a store's symbol page is orders of magnitude
+    # smaller); an overflowing document is rejected here, unparsed.
+    if len(stdout.encode("utf-8")) > STDOUT_CAP_BYTES:
+        raise ProviderUnavailable(
+            f"cppgraph {args[0]} stdout exceeds the {STDOUT_CAP_BYTES}-byte cap — treated"
+            " as unparsable"
+        )
+    return stdout, stderr, proc.returncode
+
+
+def _kill_tree(proc: subprocess.Popen) -> None:
+    """SIGKILL the whole process group (the child was started in its own
+    session, so its children die with it), then reap the direct child."""
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        proc.kill()
+    try:
+        proc.communicate(timeout=5)
+    except (subprocess.SubprocessError, OSError):
+        pass
+
+
+def _require(condition: bool, message: str) -> None:
+    if not condition:
+        raise ProviderUnavailable(f"cppgraph fingerprints document shape violation: {message}")
+
+
+def _resolution_detail(doc: dict) -> str | None:
+    """The not-found resolution's stated reason, when the document names one
+    (the find miss document carries no extra context — None stays silent)."""
+    error = doc.get("error")
+    return error if isinstance(error, str) else None
+
+
+def _strict_int(value: object) -> int | None:
+    """The value as an int, None when it is not strictly an integer (a JSON
+    boolean is invalid even where the language conflates bool and int)."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return None
+
+
+def _validate_document(document: object) -> None:
+    """The v1 shape, fail-closed (mirroring the facts reader's rule): any
+    violation rejects the WHOLE document — partial delivery could hide a
+    silently degraded anchor."""
+    _require(isinstance(document, dict), "the document is not a JSON object")
+    version = _strict_int(document.get("contract_version"))
+    if version != CONTRACT_VERSION:
+        raise ProviderUnavailable(
+            f"cppgraph fingerprints contract_version {document.get('contract_version')!r}"
+            f" unsupported (this build reads contract {CONTRACT_VERSION} exactly) —"
+            " update cppgraph or masora"
+        )
+    for field in ("repo_root", "graph_source_commit", "repo_head"):
+        _require(
+            isinstance(document.get(field), str) or document.get(field) is None,
+            f"{field} must be a string or null",
+        )
+    _require(
+        isinstance(document.get("graph_behind_head"), bool),
+        "graph_behind_head must be a boolean",
+    )
+    seen_format = _strict_int(document.get("symbol_format"))
+    if seen_format != SYMBOL_FORMAT:
+        direction = (
+            "newer"
+            if seen_format is not None and seen_format > SYMBOL_FORMAT
+            else "older"
+            if seen_format is not None
+            else "unparsable"
+        )
+        raise ProviderUnavailable(
+            f"cppgraph fingerprints reports symbol format {document.get('symbol_format')!r}"
+            f" ({direction}: this build reads format {SYMBOL_FORMAT} exactly) —"
+            " re-index with cppgraph; code anchors report unknown"
+        )
+    symbols = document.get("symbols")
+    _require(isinstance(symbols, list), "symbols must be an array")
+    for entry in symbols:
+        _require(isinstance(entry, dict), "a symbols entry is not an object")
+        _require(isinstance(entry.get("symbol"), str), "a symbols entry has no symbol string")
+        _require(isinstance(entry.get("found"), bool), "a symbols entry has no found boolean")
+        if entry.get("found") is not True:
+            continue
+        _require(
+            isinstance(entry.get("definition_fingerprint"), str),
+            f"found entry {entry.get('symbol')!r} carries no definition_fingerprint",
+        )
+        snapshot = entry.get("edge_snapshot")
+        _require(
+            isinstance(snapshot, dict)
+            and isinstance(snapshot.get("edges"), str)
+            and isinstance(snapshot.get("neighbours"), dict)
+            and all(
+                isinstance(k, str) and isinstance(v, str) for k, v in snapshot["neighbours"].items()
+            ),
+            f"found entry {entry.get('symbol')!r} carries no valid edge_snapshot",
+        )
+
+
+def fingerprint_document(repo: Path, timeout: float = FINGERPRINT_TIMEOUT_S) -> dict | None:
+    """The validated v1 document for a no-symbol probe (provenance only), or
+    None when the spawn cannot answer honestly. Used by the staleness axis
+    and the doctor check — surfaces that observe the graph, not fingerprint
+    anchors with it."""
+    try:
+        return _spawn_document(repo, [], timeout)
+    except ProviderUnavailable:
         return None
-    end = end_line if end_line is not None else line
-    if line < 0 or line >= len(lines) or end < line or end >= len(lines):
-        return None
-    source = "\n".join(lines[line : end + 1])
-    return hashlib.sha256(normalize_source(source).encode("utf-8")).hexdigest()
 
 
-def edge_snapshot_of(handle: GraphHandle, identity: str) -> dict | None:
-    """`{edges, neighbours}` per FORMAT.md §4 (suspect snapshot, MASORA_DESIGN.md §12.4).
+def discover_graph_db(repo: Path) -> Path | None:
+    """Newest `*.graph.db` under `<repo>/.cppgraph/` (cppgraph's newest-wins rule).
 
-    `edges` is the symbol's own edge-set hash; `neighbours` maps each 1-hop
-    caller ∪ callee (calls edges) to its edge-set hash, self excluded.
+    The repo directory itself is the anchor — never a parent walk — so a
+    foreign graph cannot answer for this checkout. Name-level discovery
+    only: masora never opens the store, the spawn serves its content.
     """
-    row = handle.conn.execute("SELECT id FROM symbols WHERE symbol = ?", (identity,)).fetchone()
-    if row is None:
+    cpg = repo / ".cppgraph"
+    if not cpg.is_dir():
         return None
-    symbol_id = row[0]
-    neighbours: dict[str, str] = {}
-    for direction in ("src_id", "dst_id"):
-        other = "dst_id" if direction == "src_id" else "src_id"
-        for (nid,) in handle.conn.execute(
-            f"SELECT DISTINCT {other} FROM edges WHERE kind = 'calls' AND {direction} = ?",
-            (symbol_id,),
-        ):
-            if nid == symbol_id:
-                continue
-            symbol = handle.conn.execute(
-                "SELECT symbol FROM symbols WHERE id = ?", (nid,)
-            ).fetchone()
-            if symbol is not None and symbol[0] not in neighbours:
-                neighbours[symbol[0]] = _edge_set_hash(handle, nid)
-    return {
-        "edges": _edge_set_hash(handle, symbol_id),
-        "neighbours": dict(sorted(neighbours.items())),
-    }
+    graphs = sorted(cpg.glob("*.graph.db"), key=lambda p: p.stat().st_mtime, reverse=True)
+    return graphs[0] if graphs else None
 
 
-def _edge_set_hash(handle: GraphHandle, symbol_id: int) -> str:
-    """sha256 of the sorted distinct callee SCIP strings from `calls` edges (§5.4)."""
-    rows = handle.conn.execute(
-        "SELECT DISTINCT s.symbol FROM edges e JOIN symbols s ON s.id = e.dst_id"
-        " WHERE e.kind = 'calls' AND e.src_id = ? ORDER BY s.symbol",
-        (symbol_id,),
-    ).fetchall()
-    return hashlib.sha256("\n".join(r[0] for r in rows).encode("utf-8")).hexdigest()
+def repo_head(repo: Path) -> str | None:
+    """`git rev-parse HEAD` over the sanitized git environment; None when not
+    a checkout, git is missing, or the spawn times out (M4)."""
+    proc = run_git(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        env=git_env(),
+    )
+    return proc.stdout.strip() if proc is not None and proc.returncode == 0 else None
+
+
+def cppgraph_registry(repo: Path, *, no_cppgraph: bool = False) -> CppgraphRegistry:
+    """The default `code` entries for both provider registries (MASORA_DESIGN.md §5.2, §6.2).
+
+    `no_cppgraph` forces file-only. Unavailable with a stated `reason` when
+    the spawn cannot answer honestly or the graph is not at HEAD (§5.2:
+    re-index first → `unknown` shadows); a missing store and `no_cppgraph`
+    are silent (cppgraph is optional).
+    """
+    if no_cppgraph:
+        return CppgraphRegistry(None, None, None, None, None)
+    db = discover_graph_db(repo)
+    if db is None:
+        return CppgraphRegistry(None, None, None, None, None)
+    try:
+        doc = _spawn_document(repo, [], FINGERPRINT_TIMEOUT_S)
+    except ProviderUnavailable as exc:
+        return CppgraphRegistry(None, None, db, None, str(exc))
+    commit = doc["graph_source_commit"]
+    head = doc["repo_head"]
+    if commit is None or head is None:
+        return CppgraphRegistry(
+            None,
+            None,
+            db,
+            commit,
+            f"cannot verify the graph is current (indexed commit: {commit or 'none'},"
+            f" HEAD: {head or 'none'}) — code anchors report unknown",
+        )
+    if commit != head:
+        behind = " (the graph is behind HEAD)" if doc["graph_behind_head"] else ""
+        return CppgraphRegistry(
+            None,
+            None,
+            db,
+            commit,
+            f"the graph was indexed at {commit[:12]} but HEAD is {head[:12]}{behind}"
+            " — re-index with cppgraph; code anchors report unknown (MASORA_DESIGN.md §5.2)",
+        )
+    resolved_repo = repo.resolve()
+    lookup = _lookup_factory(resolved_repo)
+
+    def fingerprint(kind: str, identity: str) -> str | None:
+        if kind != "code":
+            return None
+        entry = lookup(identity)
+        return entry["definition_fingerprint"] if entry else None
+
+    def edge_snapshot(kind: str, identity: str) -> dict | None:
+        if kind != "code":
+            return None
+        entry = lookup(identity)
+        return entry["edge_snapshot"] if entry else None
+
+    return CppgraphRegistry(fingerprint, edge_snapshot, db, commit, None, lookup)

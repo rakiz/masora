@@ -16,6 +16,20 @@ def _clean_git_environ():
 
 
 @pytest.fixture
+def stub_bin(tmp_path, monkeypatch) -> Path:
+    """A bin dir placed FIRST on PATH for stub `cppgraph` executables
+    (helpers.install_stub_cppgraph / install_stub_graph). The suite never
+    depends on a real cppgraph install: every test exercising the provider
+    requests this fixture and installs a stub emitting a golden contract
+    document. PATH is prepended, not replaced — a test that must prove the
+    absent-binary behavior replaces PATH instead (monkeypatch.setenv)."""
+    bin_dir = tmp_path / "stub-bin"
+    bin_dir.mkdir()
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+    return bin_dir
+
+
+@pytest.fixture
 def base(tmp_path) -> Path:
     path = tmp_path / "base"
     path.mkdir()

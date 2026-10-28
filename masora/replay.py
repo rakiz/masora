@@ -66,7 +66,7 @@ def replay_structural_claims(registry: CppgraphRegistry, result: CheckResult) ->
                     path=audited.path,
                     tool=audited.proof_query["tool"],
                     outcome="unavailable",
-                    detail=registry.reason or "the graph store could not be read for replay",
+                    detail=registry.reason or "the graph provider is unavailable for replay",
                 )
             )
             continue
@@ -159,6 +159,8 @@ def _newest_active_claim(
 
 def _detail(proof_query: dict, replayed: ReplayResult) -> str:
     """The human-readable expected-vs-got (or why the query could not run)."""
+    if replayed.detail:
+        return replayed.detail
     if replayed.outcome == "mismatch" and replayed.result is not None:
         expect = proof_query["expect"]
         return (
@@ -171,4 +173,7 @@ def _detail(proof_query: dict, replayed: ReplayResult) -> str:
             f"{proof_query['tool']} is a registered prefix but not a query this provider"
             " replays (honest two-step)"
         )
-    return "the graph store could not be read for replay"
+    return (
+        "the graph provider cannot replay directional queries over the"
+        " `cppgraph fingerprints` contract (honest two-step)"
+    )

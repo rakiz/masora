@@ -77,8 +77,10 @@ def make_repo(tmp_path: Path) -> tuple[Path, str]:
     return repo, head
 
 
-def write_graph(repo: Path, commit: str, **kwargs) -> Path:
-    from helpers import write_graph_db
+def write_graph(repo: Path, commit: str, **kwargs) -> dict:
+    """Install the stub fingerprint document (masora consumes the
+    `cppgraph fingerprints` spawn; it never opens a graph.db)."""
+    from helpers import install_stub_graph
 
     symbols = kwargs.pop(
         "symbols",
@@ -87,9 +89,7 @@ def write_graph(repo: Path, commit: str, **kwargs) -> Path:
             SYM_B: ("mongo/engine.cpp", 5, 6),
         },
     )
-    return write_graph_db(
-        repo / ".cppgraph" / "repo.graph.db", commit=commit, symbols=symbols, **kwargs
-    )
+    return install_stub_graph(globals()["STUB_BIN"], repo, commit, symbols, kwargs.pop("calls", []))
 
 
 def make_base(name: str = "base", git_init: bool = True) -> Path:
@@ -126,6 +126,15 @@ def facts(
     captured = capsys.readouterr()
     document = json.loads(captured.out) if captured.out.strip() else None
     return code, document, captured.err
+
+
+@pytest.fixture(autouse=True)
+def _stub_cppgraph(stub_bin):
+    """The suite never depends on a real cppgraph install: every test in this
+    module runs with the stub binary on PATH (make_repo installs its golden
+    document)."""
+    globals()["STUB_BIN"] = stub_bin
+    yield stub_bin
 
 
 @pytest.fixture
@@ -261,6 +270,9 @@ def test_facts_stale_and_refuted_none_match_newest_version(tmp_path, base, capsy
     (repo / "mongo" / "engine.cpp").write_text(
         SOURCE.replace("    stop();", "    halt();"), encoding="utf-8"
     )
+    # the graph re-fingerprints the drifted source (the stub recomputes its
+    # document from the repo files)
+    write_graph(repo, head)
     assert build_index(base, repo).errors == []
 
     code, document, _err = facts(capsys, repo, symbol=SYM_A)

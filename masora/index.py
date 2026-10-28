@@ -761,16 +761,14 @@ def build_index(
     fingerprints: Mapping[str, resolve.FingerprintFn | None] | None = None,
     edge_snapshots: Mapping[str, resolve.EdgeSnapshotFn | None] | None = None,
     db_path: Path | None = None,
-    cppgraph: Path | None = None,
     no_cppgraph: bool = False,
 ) -> IndexResult:
     """Full rebuild from the base tree; raises IndexingError on unusable inputs.
 
     Without injected registries the defaults ship the `file` provider plus the
-    `code` provider from `masora/providers.py` (`cppgraph`: explicit graph.db
-    or None = auto-discover `<repo>/.cppgraph/*.graph.db`; `no_cppgraph`
-    forces file-only). The graph's indexed commit is exposed on the result and
-    in the index meta (MASORA_DESIGN.md §5.2).
+    `code` provider from `masora/providers.py` (the `cppgraph fingerprints`
+    spawn; `no_cppgraph` forces file-only). The graph's indexed commit is
+    exposed on the result and in the index meta (MASORA_DESIGN.md §5.2).
     """
     if not repo.is_dir():
         raise IndexingError(
@@ -791,18 +789,19 @@ def build_index(
     graph_db: Path | None = None
     registry = None
     if fingerprints is None:
-        from .providers import cppgraph_registry
+        from .providers import ProviderUnavailable, cppgraph_registry
 
-        registry = cppgraph_registry(repo, cppgraph=cppgraph, no_cppgraph=no_cppgraph)
+        registry = cppgraph_registry(repo, no_cppgraph=no_cppgraph)
         if registry.available:
             graph_commit = registry.graph_commit
             graph_db = registry.db
         # M1: the observed graph source_commit is stored even when the registry
-        # is UNAVAILABLE (graph behind HEAD, schema mismatch, …) — under a
+        # is UNAVAILABLE (graph behind HEAD, spawn failure, …) — under a
         # separate meta key, so the staleness axis can distinguish "built
         # without a usable graph" from "the graph was re-indexed since".
         graph_seen_commit = registry.graph_commit
-        fingerprints = {"file": file_fingerprint_provider(repo), "code": registry.fingerprints}
+        file_provider = file_fingerprint_provider(repo)
+        fingerprints = {"file": file_provider, "code": registry.fingerprints}
         if edge_snapshots is None:
             edge_snapshots = {"code": registry.edges}
         if registry.reason is not None and _has_code_anchors(parsed):
@@ -814,14 +813,33 @@ def build_index(
         # build — compose_outcomes runs for the degraded counterfactual AND
         # again inside resolve_lineage; the memo shares those provider calls.
         memo_fp, memo_edges = resolve.memoized(dict(fingerprints), dict(edge_snapshots or {}))
-        entries = _resolve_all(
-            parsed,
-            tombstoned,
-            memo_fp,
-            memo_edges,
-            _pending_ids(parsed, base_dir),
-            prober,
-        )
+        try:
+            entries = _resolve_all(
+                parsed,
+                tombstoned,
+                memo_fp,
+                memo_edges,
+                _pending_ids(parsed, base_dir),
+                prober,
+            )
+        except ProviderUnavailable as exc:
+            if registry is None:
+                raise
+            # The spawn broke MID-build (the probe succeeded): re-evaluate
+            # the whole build with the code provider disabled — a None
+            # fingerprint would read as not_found and guess `stale`.
+            diags.append(Diag("warning", W_IDX_GRAPH, f"{exc} — code anchors report unknown"))
+            memo_fp, memo_edges = resolve.memoized(
+                {"file": file_fingerprint_provider(repo), "code": None}, {"code": None}
+            )
+            entries = _resolve_all(
+                parsed,
+                tombstoned,
+                memo_fp,
+                memo_edges,
+                _pending_ids(parsed, base_dir),
+                prober,
+            )
     finally:
         if registry is not None:
             registry.close()
@@ -922,7 +940,7 @@ def _stale_reason(
     db: Path, base_dir: Path, repo: Path | None = None
 ) -> tuple[bool | None, str | None]:
     stored = _stored_meta(db)
-    from .providers import discover_graph_db, open_graph, repo_head
+    from .providers import discover_graph_db, fingerprint_document, repo_head
 
     checks: list[tuple[bool, str]] = []
     current_base = _base_head(base_dir)
@@ -936,37 +954,34 @@ def _stale_reason(
             checks.append(
                 (moved, "base or code state moved since the index build (code HEAD changed)")
             )
-        graph_db = discover_graph_db(repo)
-        if graph_db is not None:
-            handle = open_graph(graph_db)
-            if handle is not None:
-                current_graph = handle.source_commit
-                handle.conn.close()
-                if current_graph:
-                    built_usable = stored.get("graph_commit") or ""
-                    if built_usable:
-                        # Built WITH a usable graph: compare it against the
-                        # current one directly.
-                        if built_usable != current_graph:
-                            checks.append(
-                                (
-                                    True,
-                                    "base or code state moved since the index build (the graph store was re-indexed)",
-                                )
+        doc = fingerprint_document(repo) if discover_graph_db(repo) is not None else None
+        if doc is not None:
+            current_graph = doc.get("graph_source_commit")
+            if current_graph:
+                built_usable = stored.get("graph_commit") or ""
+                if built_usable:
+                    # Built WITH a usable graph: compare it against the
+                    # current one directly.
+                    if built_usable != current_graph:
+                        checks.append(
+                            (
+                                True,
+                                "base or code state moved since the index build (the graph store was re-indexed)",
                             )
-                    else:
-                        # Built WITHOUT a usable graph: the observed
-                        # source_commit (separate meta key) tells "the graph
-                        # became usable (or was re-indexed) later" apart from
-                        # "no graph then, same store now" — the latter never
-                        # cries wolf.
-                        seen = stored.get("graph_seen_commit") or ""
-                        if seen != current_graph:
-                            reason = (
-                                "the graph store changed since the index build "
-                                "(built without a usable graph — it became usable or was re-indexed since)"
-                            )
-                            checks.append((True, reason))
+                        )
+                else:
+                    # Built WITHOUT a usable graph: the observed
+                    # source_commit (separate meta key) tells "the graph
+                    # became usable (or was re-indexed) later" apart from
+                    # "no graph then, same store now" — the latter never
+                    # cries wolf.
+                    seen = stored.get("graph_seen_commit") or ""
+                    if seen != current_graph:
+                        reason = (
+                            "the graph store changed since the index build "
+                            "(built without a usable graph — it became usable or was re-indexed since)"
+                        )
+                        checks.append((True, reason))
     built = _built_at_epoch(stored)
     if built is not None:
         newest = _newest_event_mtime(base_dir)

@@ -8,11 +8,11 @@ from pathlib import Path
 import pytest
 from helpers import (
     ULID_L1,
+    install_stub_graph,
     make_claim,
     make_doubt,
     make_verify,
     write_event,
-    write_graph_db,
 )
 
 from masora.cli import main
@@ -268,8 +268,20 @@ def _anchors_for(repo: Path, identities: list[str]) -> list[dict]:
         registry.close()
 
 
+_STUB_BIN: list[Path] = []
+
+
+@pytest.fixture(autouse=True)
+def _stub_cppgraph(stub_bin):
+    """The suite never depends on a real cppgraph install: _graph_at
+    installs a stub binary emitting the golden contract document."""
+    _STUB_BIN.clear()
+    _STUB_BIN.append(stub_bin)
+    yield stub_bin
+
+
 def _graph_at(repo: Path, commit: str, symbols: dict) -> None:
-    write_graph_db(repo / ".cppgraph" / "repo.graph.db", commit=commit, symbols=symbols)
+    install_stub_graph(_STUB_BIN[0], repo, commit, symbols)
 
 
 def test_explain_surfaces_the_live_git_context(tmp_path, capsys):

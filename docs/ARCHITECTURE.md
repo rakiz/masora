@@ -418,7 +418,7 @@ and the ACTIVE verify's evidence in full. An EVENT ULID (a non-lineage id —
 a verify, doubt, refute, …) resolves to the lineage carrying it: the story
 is the lineage's, never an empty render. An unknown id is
 `E-EXPLAIN-UNKNOWN` (a clean diagnostic naming the lineage-ULID rule).
-Nothing is written, ever. The graph registry's sqlite handle (opened for
+Nothing is written, ever. The graph registry (its `cppgraph` spawns serve
 the anchor states) is closed when the story is built. This promotes
 `explain (evidence-chain trace)` out of the TODO's out-of-scope list — the
 advanced-tool list is now complete (`unrefute` shipped as the ninth MCP
@@ -499,7 +499,8 @@ and adds FTS5 search. Section references are to MASORA_DESIGN.md.
   The build's provider registries are memoized per
   `(provider, identity)` (M2): the fingerprint/edge evaluation of
   `compose_outcomes` (run for the degraded counterfactual AND again inside
-  `resolve_lineage`) hits the underlying graph store once per anchor.
+  `resolve_lineage`) hits the underlying provider (the `cppgraph
+  fingerprints` spawn) once per anchor.
 - **Git relation adapter** (`masora/gitctx.py`, §6.2): once per build, the
   asking line is resolved from the `--repo` checkout with three LOCAL git
   reads and no fetch (`asking_line`: HEAD, current branch, the branch's
@@ -568,27 +569,31 @@ and adds FTS5 search. Section references are to MASORA_DESIGN.md.
   lines and full-line `//`/`#` comments dropped, whitespace runs collapsed; an
   unterminated `/*` is content. Inline `//` is not stripped (`//` occurs in
   URLs/strings mid-line).
-- **`code` provider** (`masora/providers.py`): fingerprints code anchors
-  against a cppgraph graph store — the newest `<repo>/.cppgraph/*.graph.db`
-  (store schema v5: `files`/`symbols`/`edges`/`meta`), opened read-only;
-  `--cppgraph <db>` points elsewhere, `--no-cppgraph` forces file-only. The
-  anchor identity is the SCIP symbol string recorded per FORMAT.md §4 —
-  opaque-but-structured, matched verbatim against `symbols.symbol`. Definition
-  fingerprint (§5.4): sha256 of the whitespace/comment-normalized source of
-  the definition range `symbols.line`..`symbols.end_line` inclusive
-  (0-indexed, read from the `--repo` checkout); a store without body extents
-  (`end_line`, #504-built binaries only) hashes the single definition line. An
-  unknown symbol or unreadable/escaping definition file is `not_found` (fails
-  to match). Edge-set fingerprint (§5.4): sha256 of the sorted distinct callee
-  SCIP strings from `calls` edges only. Neighbour snapshot (§12.4): 1-hop
-  callers ∪ callees, identity → that neighbour's edge-set hash. **Store
-  schema-version gate**: ONLY the exact store schema the reader was learned
-  against is accepted — a missing, unparsable, older or newer
-  `schema_version` meta row makes the store unavailable (`unknown` shadows +
-  `W-IDX-GRAPH` naming the seen version). **Graph
-  currency policy (§5.2)**: the store's `meta.source_commit` must equal the
-  `--repo` git HEAD, decided once per index build — on mismatch, missing
-  commit/HEAD, or an unreadable store, ALL code anchors are unavailable (`unknown` shadows; a warning
+- **`code` provider** (`masora/providers.py`): fingerprints code anchors by
+  spawning `cppgraph fingerprints --repo <path> [--symbol <scip> ...]` — one
+  versioned JSON document (contract v1) whose per-symbol entries carry
+  `found`, the definition fingerprint and the edge snapshot (`edges` + 1-hop
+  `neighbours`); masora NEVER opens `<repo>/.cppgraph/*.graph.db`, the
+  document is the only surface. `--no-cppgraph` forces file-only. The anchor
+  identity is the SCIP symbol string recorded per FORMAT.md §4 —
+  opaque-but-structured, matched verbatim by cppgraph (no fuzzy resolution in
+  v1); the definition fingerprint is sha256 of the whitespace/comment-
+  normalized definition-range source and the edge-set fingerprint is sha256
+  of the sorted distinct callee SCIP strings from `calls` edges — the math
+  lives cppgraph-side, byte-for-byte pinned by its parity tests. A symbol the
+  document reports `found: false` for is `not_found` (fails to match).
+  **Spawn discipline**: 2 s wall-clock timeout, stdin detached, the process
+  tree killed on timeout, an stdout cap, the binary located via PATH; ANY
+  failure — absent binary, non-zero exit, timeout, unparsable output, unknown
+  `contract_version` or a `symbol_format` other than the learned constant —
+  makes the provider unavailable (`unknown` shadows + `W-IDX-GRAPH`), never a
+  guessed value. A per-identity spawn failure after a successful probe
+  re-evaluates the whole build/explain with the code provider disabled (a
+  None would read as `not_found` and guess `stale`). **Graph
+  currency policy (§5.2)**: masora owns the refusal decision — the document's
+  `graph_source_commit` must equal its `repo_head`, decided once at registry
+  construction — on mismatch, missing commit/HEAD, or a failed spawn, ALL
+  code anchors are unavailable (`unknown` shadows; a warning
   `W-IDX-GRAPH` states why when code anchors exist) — never per-anchor, since
   the registry contract has no per-anchor availability channel (callable None
   = `not_found`) and §5.2 refuses fingerprints from a stale graph wholesale.
@@ -596,7 +601,15 @@ and adds FTS5 search. Section references are to MASORA_DESIGN.md.
   the used graph commit is exposed as `result.graph_commit` and in the index
   meta (`graph_commit`, `graph_db`). The registry feeds both the fingerprint
   registry and the edge-snapshot registry, so `suspect` (§12.4) fires for real
-  on call-neighbourhood drift.
+  on call-neighbourhood drift. Two further public-CLI spawns: write-time
+  anchor resolution (`cppgraph find <fragment> --json` — unique fragment →
+  the exact identity, ambiguous → the candidate list, the user re-invokes
+  with one) and structural-proof replay (`cppgraph who_calls` /
+  `what_it_calls` proofs replay through `callers`/`callees --json
+  --full-symbols --no-exclude-tests`, the raw edge universe, compared
+  against the recorded `expect`; a tool with no public `--json` mapping, a
+  truncated list or a spawn failure is the honest two-step — never a guess,
+  never a refusal).
 - **Schema**: `meta` (schema_version, base_path, repo_path, base_head,
   graph_commit, graph_db, built_at), `lineages` (status-tuple columns +
   `off_version` + `context_ordering` + `alias_of` — the same-as alias's
@@ -653,16 +666,17 @@ and adds FTS5 search. Section references are to MASORA_DESIGN.md.
 - **Rebuild trigger awareness**: the build stores the base's git HEAD plus
   the code state it fingerprinted (`repo_head`, `graph_commit` in meta) and
   the build moment (`built_at`, UTC ISO); `index_stale()` compares four axes
-  at read time — base HEAD, the `--repo` HEAD, the discovered graph store's
-  indexed commit (unknown sides skipped, pre-provider index rows never warn),
-  and filesystem freshness: the newest mtime across the base tree's event
+  at read time — base HEAD, the `--repo` HEAD, the `cppgraph fingerprints`
+  spawn's indexed commit (unknown sides skipped, pre-provider index rows
+  never warn), and filesystem freshness: the newest mtime across the base tree's event
   files and `deleted.toml` against `built_at` (~2 s tolerance) — which is
   what catches UNCOMMITTED `note` writes that move no git HEAD (an index can
   otherwise stay frozen while `masora facts`/`search` silently miss the
   just-written claim). `search` (CLI and MCP) renders the axis's reason in
   `W-IDX-STALE`; one walk of the base tree per read, no caching.
-- **CLI**: `masora index <base-dir> [--repo <path>] [--cppgraph <db>]
-  [--no-cppgraph]` prints the graph store used, counts by status;
+- **CLI**: `masora index <base-dir> [--repo <path>] [--no-cppgraph]` prints
+  the graph commit served through the `cppgraph fingerprints` spawn, counts
+  by status;
   `masora search [<base-dir>] <query> [--repo <path>] [--any-version]` runs
   FTS and renders `lineage [resolution verification flags]` + matched
   versions with their `[established: …]` context suffixes (MCP tools come

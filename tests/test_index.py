@@ -20,11 +20,11 @@ from helpers import (
     ULID_V1A,
     ULID_V2A,
     anchor,
+    install_stub_graph,
     make_claim,
     make_doubt,
     make_verify,
     write_event,
-    write_graph_db,
 )
 
 from masora.cli import main
@@ -595,10 +595,18 @@ def cpp_repo(tmp_path, source=CPP_SOURCE_V1):
     return repo, git(repo, "rev-parse", "HEAD")
 
 
-def write_cppgraph(repo, head, symbols, calls):
-    return write_graph_db(
-        repo / ".cppgraph" / f"{repo.name}.graph.db", commit=head, symbols=symbols, calls=calls
-    )
+@pytest.fixture(autouse=True)
+def _stub_cppgraph(stub_bin, monkeypatch):
+    """Every test in this module runs with the stub `cppgraph` on PATH; the
+    shim below installs its per-test golden document into that bin dir."""
+    globals()["STUB_BIN"] = stub_bin
+    yield stub_bin
+
+
+def write_cppgraph(repo, head, symbols, calls, mode="ok"):
+    """Install the stub fingerprint document for `repo` (never a SQLite
+    store — masora consumes the `cppgraph fingerprints` spawn)."""
+    return install_stub_graph(globals()["STUB_BIN"], repo, head, symbols, calls, mode)
 
 
 def code_anchor(repo, identity=SYM_A):
@@ -656,37 +664,54 @@ def test_code_graph_behind_head_reports_unknown_with_warning(base, home, tmp_pat
     assert db_rows(result.db_path, "SELECT resolution, unknown FROM lineages") == [("unknown", 1)]
 
 
-@pytest.mark.parametrize("seen", ["6", "4"])
-def test_code_graph_schema_version_mismatch_unknown_with_warning(base, home, tmp_path, seen):
+def test_code_graph_unknown_contract_version_reports_unknown(base, home, tmp_path):
+    """The contract-version gate rides the document: an unknown major version
+    degrades to unknown (W-IDX-GRAPH naming it), never a guessed status."""
     repo, head = cpp_repo(tmp_path)
-    db = write_cppgraph(repo, head, V1_SYMBOLS, [(SYM_A, SYM_B), (SYM_A, SYM_C)])
+    write_cppgraph(repo, head, V1_SYMBOLS, [(SYM_A, SYM_B), (SYM_A, SYM_C)])
     snap = code_anchor(repo)
-    conn = sqlite3.connect(db)
-    conn.execute("UPDATE meta SET value = ? WHERE key = 'schema_version'", (seen,))
-    conn.commit()
-    conn.close()
+    write_cppgraph(repo, head, V1_SYMBOLS, [(SYM_A, SYM_B), (SYM_A, SYM_C)], mode="version")
     write_event(base, CLAIM_REL, make_claim(ULID_L1, anchors=[snap]))
     result = build_index(base, repo)
     assert result.exit_code() == 2
     (warning,) = result.warnings
     assert warning.code == "W-IDX-GRAPH"
-    assert f"schema_version {seen}" in warning.message
+    assert "contract_version" in warning.message
     assert db_rows(result.db_path, "SELECT resolution, unknown FROM lineages") == [("unknown", 1)]
 
 
-def test_code_graph_missing_schema_version_row_unknown_with_warning(base, home, tmp_path):
+def test_code_graph_symbol_format_mismatch_reports_unknown(base, home, tmp_path):
+    """The symbol-format gate rides the contract document: a format this
+    build was not learned against degrades to unknown, never a guess."""
+    from helpers import install_stub_cppgraph
+
     repo, head = cpp_repo(tmp_path)
-    db = write_cppgraph(repo, head, V1_SYMBOLS, [(SYM_A, SYM_B), (SYM_A, SYM_C)])
+    doc = write_cppgraph(repo, head, V1_SYMBOLS, [(SYM_A, SYM_B), (SYM_A, SYM_C)])
     snap = code_anchor(repo)
-    conn = sqlite3.connect(db)
-    conn.execute("DELETE FROM meta WHERE key = 'schema_version'")
-    conn.commit()
-    conn.close()
+    doc = dict(doc)
+    doc["symbol_format"] = 2
+    install_stub_cppgraph(globals()["STUB_BIN"], doc)
     write_event(base, CLAIM_REL, make_claim(ULID_L1, anchors=[snap]))
     result = build_index(base, repo)
+    assert result.exit_code() == 2
     (warning,) = result.warnings
     assert warning.code == "W-IDX-GRAPH"
-    assert "no schema_version meta row" in warning.message
+    assert "symbol format 2" in warning.message
+    assert db_rows(result.db_path, "SELECT resolution, unknown FROM lineages") == [("unknown", 1)]
+
+
+def test_code_graph_failed_spawn_reports_unknown(base, home, tmp_path):
+    """A spawn that exits non-zero degrades to unknown with a stated reason —
+    the W-IDX-GRAPH path, never an error, never a guess."""
+    repo, head = cpp_repo(tmp_path)
+    write_cppgraph(repo, head, V1_SYMBOLS, [(SYM_A, SYM_B), (SYM_A, SYM_C)])
+    snap = code_anchor(repo)
+    write_cppgraph(repo, head, V1_SYMBOLS, [(SYM_A, SYM_B), (SYM_A, SYM_C)], mode="exit")
+    write_event(base, CLAIM_REL, make_claim(ULID_L1, anchors=[snap]))
+    result = build_index(base, repo)
+    assert result.exit_code() == 2
+    (warning,) = result.warnings
+    assert warning.code == "W-IDX-GRAPH"
     assert db_rows(result.db_path, "SELECT resolution, unknown FROM lineages") == [("unknown", 1)]
 
 
@@ -748,7 +773,8 @@ def test_suspect_fires_on_own_edge_drift(base, home, tmp_path):
 
 def test_cli_index_graph_line_and_flags(base, home, tmp_path, capsys):
     repo, head = cpp_repo(tmp_path)
-    graph_db = write_cppgraph(repo, head, V1_SYMBOLS, [(SYM_A, SYM_B), (SYM_A, SYM_C)])
+    graph_db = repo / ".cppgraph" / f"{repo.name}.graph.db"
+    write_cppgraph(repo, head, V1_SYMBOLS, [(SYM_A, SYM_B), (SYM_A, SYM_C)])
     write_event(base, CLAIM_REL, make_claim(ULID_L1, anchors=[code_anchor(repo)]))
     assert main(["index", str(base), "--repo", str(repo)]) == 0
     out = capsys.readouterr().out
@@ -758,13 +784,10 @@ def test_cli_index_graph_line_and_flags(base, home, tmp_path, capsys):
     out = capsys.readouterr().out
     assert "graph: none — code anchors report unknown" in out
     assert "status counts: current=0 stale=0 restored=0 none=0 unknown=1" in out
-    explicit = tmp_path / "elsewhere"
-    explicit.mkdir()
-    explicit_db = write_graph_db(
-        explicit / "explicit.graph.db", commit=head, symbols=V1_SYMBOLS, calls=[(SYM_A, SYM_B)]
-    )
-    assert main(["index", str(base), "--repo", str(repo), "--cppgraph", str(explicit_db)]) == 0
-    assert str(explicit_db) in capsys.readouterr().out
+    # the explicit --cppgraph store path is gone: the provider is the spawn,
+    # which discovers the store itself — the flag is refused by argparse
+    with pytest.raises(SystemExit):
+        main(["index", str(base), "--repo", str(repo), "--cppgraph", str(tmp_path / "x.db")])
 
 
 def test_cli_index_graph_behind_head_warns(base, home, tmp_path, capsys):

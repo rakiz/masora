@@ -1,14 +1,20 @@
 """CLI-level tests for the check-side structural-proof replay pass
-(DESIGN-replay-recheck-same-as.md §2.3(b), Wave 2).
+(DESIGN-replay-recheck-same-as.md §2.3(b), Wave 2) over the public
+`cppgraph` CLI spawns.
 
-Every test drives `masora check` through `masora.cli.main` over a real base +
-a real git checkout with a fixture cppgraph store at HEAD. The invariants
-pinned: replay runs by default when a graph is discovered (owner decision
-§6.7) and only after `check_base` completes with zero errors; a definitive
-mismatch/not_found warns `W-REPLAY-MISMATCH` — WARNING ONLY, statuses stay as
-authored; `--no-replay` opts out (the pass-level `W-REPLAY` fires instead); a
-forced `--replay` with no discoverable store is an error; `check_base` itself
-stays provider-free (sync/gc paths unchanged).
+Every test drives `masora check` through `masora.cli.main` over a real base
++ a real git checkout with a stub `cppgraph` binary (never a real install):
+the replay spawns the mapped query command (`cppgraph.who_calls` →
+`callers`, `cppgraph.what_it_calls` → `callees`, both `--json
+--full-symbols --no-exclude-tests`) and compares the returned identity set
+against the recorded `expect`. The invariants pinned: replay runs by
+default when a store is discovered (owner decision §6.7) and only after
+`check_base` completes with zero errors; a definitive mismatch/not_found
+warns `W-REPLAY-MISMATCH` — WARNING ONLY, statuses stay as authored; a
+spawn failure is the honest two-step (`W-REPLAY`, outcome unknown, never a
+guess); `--no-replay` opts out; a forced `--replay` with no discoverable
+store is an error; `check_base` itself stays provider-free; sync/gc/compact
+never replay.
 """
 
 from __future__ import annotations
@@ -16,12 +22,12 @@ from __future__ import annotations
 import contextlib
 import inspect
 import io
-import sqlite3
+import os
 import subprocess
 from pathlib import Path
 
 import pytest
-from helpers import SHA, make_claim, make_verify, write_event, write_graph_db
+from helpers import install_stub_graph, make_claim, make_verify, write_event
 
 from masora.checker import check_base
 from masora.cli import main
@@ -57,9 +63,15 @@ def proof_query(symbol: str = SYM_A, value=None, tool: str = "cppgraph.what_it_c
     }
 
 
+@pytest.fixture(autouse=True)
+def _stub_cppgraph(stub_bin):
+    yield stub_bin
+
+
 @pytest.fixture
-def graph_repo(tmp_path: Path):
-    """A git checkout with a fixture cppgraph store at HEAD (schema v5)."""
+def graph_repo(stub_bin, tmp_path: Path):
+    """A git checkout with a discovered store (a name-level marker) + the
+    stub provider answering at HEAD."""
     repo = tmp_path / "repo"
     repo.mkdir()
     git(repo, "init", "-b", "main")
@@ -68,15 +80,16 @@ def graph_repo(tmp_path: Path):
     git(repo, "add", "-A")
     git(repo, "commit", "-m", "src", "--allow-empty")
     head = git(repo, "rev-parse", "HEAD")
-    write_graph_db(
-        repo / ".cppgraph" / "repo.graph.db",
-        commit=head,
-        symbols={
+    install_stub_graph(
+        stub_bin,
+        repo,
+        head,
+        {
             SYM_A: ("mongo/engine.cpp", 1, 4),
             SYM_B: ("mongo/engine.cpp", 5, 6),
             SYM_C: ("mongo/engine.cpp", 7, 8),
         },
-        calls=[(SYM_A, SYM_B), (SYM_A, SYM_C)],
+        [(SYM_A, SYM_B), (SYM_A, SYM_C)],
     )
     return repo, head
 
@@ -109,6 +122,20 @@ def run_check(base: Path, *extra: str, monkeypatch) -> tuple[int, str]:
     return code, out.getvalue()
 
 
+def test_check_replay_match_is_silent(graph_repo, structural_base, monkeypatch):
+    """A matching proof (the stub serves what_it_calls(SYM_A) = {SYM_B,
+    SYM_C}, the recorded expect): no diagnostic, `proof replay: match`,
+    exit 0."""
+    repo, head = graph_repo
+    code, out = run_check(structural_base, "--repo", str(repo), monkeypatch=monkeypatch)
+    assert code == 0
+    assert "W-REPLAY" not in out
+    assert "proof replay: match" in out
+    assert "clean: no errors, no warnings" in out
+    assert "replay pass: 1 structural proof(s) evaluated against" in out
+    assert head[:12] in out
+
+
 def test_check_replay_mismatch_warns_warning_only(graph_repo, structural_base, monkeypatch):
     """The recorded expect does not match the graph's edge universe →
     W-REPLAY-MISMATCH, and the pass-level W-REPLAY is gone. Warning only:
@@ -128,33 +155,48 @@ def test_check_replay_mismatch_warns_warning_only(graph_repo, structural_base, m
     assert "verification: verified" in out  # the authored status never moves
 
 
-def test_check_replay_match_is_silent(graph_repo, structural_base, monkeypatch):
-    """A matching proof: no diagnostic at all, `proof replay: match`, exit 0."""
-    repo, head = graph_repo
+def test_check_replay_not_found_is_definitive_mismatch_warning(
+    graph_repo, structural_base, monkeypatch
+):
+    """A proof_query whose symbol is not in the graph: the schema:1 miss
+    document is definitive not_found → W-REPLAY-MISMATCH."""
+    repo, _head = graph_repo
+    write_event(
+        structural_base,
+        f"2026-09/graph/{ULID_CLAIM}.claim.md",
+        structural_claim(proof_query=proof_query(symbol="scip-clang cxx . . mongo/Gone#nope().")),
+    )
     code, out = run_check(structural_base, "--repo", str(repo), monkeypatch=monkeypatch)
-    assert code == 0
-    assert "W-REPLAY" not in out
-    assert "proof replay: match" in out
-    assert "clean: no errors, no warnings" in out
-    assert "replay pass: 1 structural proof(s) evaluated against" in out
-    assert head[:12] in out
+    assert code == 2
+    assert "warning W-REPLAY-MISMATCH" in out and "not_found" in out
+
+
+def test_check_replay_spawn_failure_is_the_honest_two_step(
+    graph_repo, structural_base, monkeypatch, tmp_path
+):
+    """A replay spawn that fails (no cppgraph on PATH): W-REPLAY per claim
+    (outcome unknown) — WARNING ONLY, statuses stay as authored, never a
+    guessed match, never a refusal."""
+    repo, _head = graph_repo
+    empty = tmp_path / "empty-bin"
+    empty.mkdir()
+    monkeypatch.setenv("PATH", str(empty) + os.pathsep + "/usr/bin")
+    code, out = run_check(structural_base, "--repo", str(repo), monkeypatch=monkeypatch)
+    assert code == 2
+    assert "warning W-REPLAY:" in out and "could not evaluate" in out
+    assert "W-REPLAY-MISMATCH" not in out
+    assert "verification: verified" in out  # the authored status never moves
 
 
 def test_check_no_replay_opts_out(graph_repo, structural_base, monkeypatch):
     """--no-replay skips the pass: the pass-level W-REPLAY fires as before,
     never a mismatch warning."""
     repo, _head = graph_repo
-    write_event(
-        structural_base,
-        f"2026-09/graph/{ULID_CLAIM}.claim.md",
-        structural_claim(proof_query=proof_query(value=[SYM_B])),
-    )
     code, out = run_check(
         structural_base, "--repo", str(repo), "--no-replay", monkeypatch=monkeypatch
     )
     assert code == 2
     assert "warning W-REPLAY:" in out
-    assert "W-REPLAY-MISMATCH" not in out
     assert "proof replay: unknown (provider not wired)" in out
 
 
@@ -185,48 +227,10 @@ def test_replay_flag_requires_repo(structural_base, monkeypatch):
         run_check(structural_base, "--replay", monkeypatch=monkeypatch)
 
 
-def test_check_unavailable_store_warns_w_replay_per_claim(graph_repo, structural_base, monkeypatch):
-    """A store present but behind HEAD: the pass runs and every audited claim
-    reports W-REPLAY (outcome unknown) — never a silent pass, never a guess."""
-    repo, _head = graph_repo
-    write_graph_db(
-        repo / ".cppgraph" / "stale.graph.db",
-        commit=SHA,  # not the checkout's HEAD
-        symbols={SYM_A: ("engine.cpp", 1, 4), SYM_B: ("engine.cpp", 5, 6)},
-        calls=[(SYM_A, SYM_B)],
-    )
-    code, out = run_check(structural_base, "--repo", str(repo), monkeypatch=monkeypatch)
-    assert code == 2
-    assert "warning W-REPLAY:" in out and "could not evaluate" in out
-    assert "W-REPLAY-MISMATCH" not in out
-    assert "proof replay: unknown" in out
-
-
-def test_check_unsupported_tool_warns_w_replay(graph_repo, structural_base, monkeypatch):
-    """A registered-prefix tool outside the replay whitelist (legacy
-    `cppgraph.calls`): W-REPLAY with the honest two-step wording."""
-    repo, _head = graph_repo
-    write_event(
-        structural_base,
-        f"2026-09/graph/{ULID_CLAIM}.claim.md",
-        structural_claim(proof_query=proof_query(tool="cppgraph.calls")),
-    )
-    code, out = run_check(structural_base, "--repo", str(repo), monkeypatch=monkeypatch)
-    assert code == 2
-    assert "warning W-REPLAY:" in out and "not a query this provider replays" in out
-    assert "W-REPLAY-MISMATCH" not in out
-
-
 def test_replay_pass_runs_only_after_zero_errors(graph_repo, structural_base, monkeypatch):
     """A broken tree is never replay-audited: the check errors stand and no
     replay warnings are added (the pass runs after check_base, errors first)."""
     repo, _head = graph_repo
-    write_event(
-        structural_base,
-        f"2026-09/graph/{ULID_CLAIM}.claim.md",
-        structural_claim(proof_query=proof_query(value=[SYM_B])),
-    )
-    # Break the tree: a second event file with the SAME id (E-DUP-ID).
     write_event(
         structural_base,
         f"2026-09/other/{ULID_VERIFY}.verify.md",
@@ -250,73 +254,6 @@ def test_check_base_stays_provider_free(graph_repo, structural_base):
     assert [d.code for d in result.diags] == ["W-REPLAY"]
     assert result.exit_code() == 2
     assert result.structural_claims[0].lineage == ULID_CLAIM
-
-
-def test_check_replay_not_found_is_definitive_mismatch_warning(
-    graph_repo, structural_base, monkeypatch
-):
-    """A proof_query whose symbol is absent from the store: definitive
-    not_found → W-REPLAY-MISMATCH (the recorded proof no longer replays)."""
-    repo, _head = graph_repo
-    write_event(
-        structural_base,
-        f"2026-09/graph/{ULID_CLAIM}.claim.md",
-        structural_claim(proof_query=proof_query(symbol="scip-clang cxx . . mongo/Gone#nope().")),
-    )
-    code, out = run_check(structural_base, "--repo", str(repo), monkeypatch=monkeypatch)
-    assert code == 2
-    assert "warning W-REPLAY-MISMATCH" in out and "not_found" in out
-
-
-def test_replay_reads_store_directly_uncapped(graph_repo, structural_base, monkeypatch):
-    """The replayed result is the raw store edge universe (uncapped, test
-    callers included): a who_calls proof over 11 callers matches exactly —
-    the MCP tools' caps/defaults would have diverged."""
-    repo, _head = graph_repo
-    conn = sqlite3.connect(repo / ".cppgraph" / "repo.graph.db")
-    sym_rows = conn.execute("SELECT id, symbol FROM symbols").fetchall()
-    a_id = next(i for i, s in sym_rows if s == SYM_B)
-    for n in range(10):
-        conn.execute(
-            "INSERT INTO symbols (id, symbol) VALUES (?, ?)",
-            (100 + n, f"scip-clang cxx . . m/X#{n}()."),
-        )
-        conn.execute(
-            "INSERT INTO edges (kind, src_id, dst_id) VALUES ('calls', ?, ?)", (100 + n, a_id)
-        )
-    conn.commit()
-    conn.close()
-    # The store must sit AT the checkout HEAD (the replay freshness gate), so
-    # rewrite it with the extra edges after the extra commit.
-    git(repo, "add", "-A")
-    git(repo, "commit", "-m", "more callers", "--allow-empty")
-    new_head = git(repo, "rev-parse", "HEAD")
-    write_graph_db(
-        repo / ".cppgraph" / "repo.graph.db",
-        commit=new_head,
-        symbols={SYM_A: ("e.cpp", 1, 4), SYM_B: ("e.cpp", 5, 6), SYM_C: ("e.cpp", 7, 8)}
-        | {f"scip-clang cxx . . m/X#{n}().": ("e.cpp", 20 + n, 20 + n) for n in range(10)},
-        calls=[(SYM_A, SYM_B), (SYM_A, SYM_C)]
-        + [(f"scip-clang cxx . . m/X#{n}().", SYM_B) for n in range(10)],
-    )
-    write_event(
-        structural_base,
-        f"2026-09/graph/{ULID_CLAIM}.claim.md",
-        structural_claim(
-            proof_query={
-                "tool": "cppgraph.who_calls",
-                "args": {"symbol": SYM_B},
-                "expect": {
-                    "op": "set-equality",
-                    "value": [SYM_A] + [f"scip-clang cxx . . m/X#{n}()." for n in range(10)],
-                },
-                "provider_version": "cppgraph 0.1.0",
-            }
-        ),
-    )
-    code, out = run_check(structural_base, "--repo", str(repo), monkeypatch=monkeypatch)
-    assert code == 0
-    assert "proof replay: match" in out
 
 
 def test_sync_gc_compact_never_replay(structural_base, tmp_path, monkeypatch):
@@ -347,11 +284,7 @@ def test_sync_gc_compact_never_replay(structural_base, tmp_path, monkeypatch):
     # through the check pass, so any call here is a boundary violation.
     graph_repo = tmp_path / "repo"
     (graph_repo / ".cppgraph").mkdir(parents=True)
-    write_graph_db(
-        graph_repo / ".cppgraph" / "repo.graph.db",
-        symbols={SYM_A: ("e.cpp", 1, 4), SYM_B: ("e.cpp", 5, 6), SYM_C: ("e.cpp", 7, 8)},
-        calls=[(SYM_A, SYM_B), (SYM_A, SYM_C)],
-    )
+    (graph_repo / ".cppgraph" / "repo.graph.db").touch()
     monkeypatch.chdir(graph_repo)
 
     calls: list[str] = []

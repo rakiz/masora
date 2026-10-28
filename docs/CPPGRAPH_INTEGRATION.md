@@ -483,25 +483,22 @@ switch once the feature flag is turned on.
 6. Report contract friction back to the Masora repo — shape changes land as a
    new major `contract_version`, never in place.
 
-## The symbol identity format is versioned (store meta row `symbol_format`)
+## The symbol identity format is versioned (contract field `symbol_format`)
 
 Anchor identities are load-bearing across repos and rebuilds: masora embeds
 them verbatim into the base's event files (which persist for years), and
-re-fingerprinting matches them verbatim against `symbols.symbol` in the graph
-store. The exact shape of those strings (the decorated
+`cppgraph fingerprints` matches them verbatim against the indexed symbols.
+The exact shape of those strings (the decorated
 `cxx . . $ mongo/...#method(hash).` form) is therefore a CONTRACT, not an
-internal detail, and it is versioned exactly like the store schema:
+internal detail, and it is versioned exactly like the contract itself:
 
-- cppgraph writes an integer meta row `symbol_format` into the store at build
-  time (monotone: every change to the symbol identity format bumps it).
-- masora's reader gates on it exactly like the store `schema_version`:
-  - **absent** → legacy store, accepted (it carries format 1 — every store
-    predating the row reads as format 1, so existing graphs keep working);
-  - **present and == masora's learned constant** (format 1) → accepted;
-  - **present but unparsable, or any other value** → the store is refused
-    with a reason naming the seen value, the expected format, the
-    newer/older direction, and the re-index remedy; code anchors report
-    `unknown` (the `W-IDX-GRAPH` path), nothing is guessed.
+- the `cppgraph fingerprints` document carries an integer `symbol_format`
+  field (monotone: every change to the symbol identity format bumps it);
+- masora gates on it exactly like `contract_version`:
+  - **== masora's learned constant** (format 1) → accepted;
+  - **any other value, or an unparsable one** → the provider is refused
+    (`unknown` on code anchors, the `W-IDX-GRAPH` path, naming the seen
+    format and the expected one), nothing is guessed.
 
 **Governance rule**: changing the symbol identity format without bumping
 `symbol_format` in the SAME change is a cppgraph bug — the format version and
@@ -536,43 +533,63 @@ verify it (a behavior or a test shape). An unchecked item is missing work.
 
 What cppgraph MUST supply so Masora keeps working against it — both
 directions of the integration, stated once, from the consumer side. Each
-requirement names what Masora does with it. Nothing here obligates cppgraph
-to change its internals: the store layout it already has IS the contract,
-as long as the version gates below hold.
+requirement names what Masora does with it.
 
-### 10a. The graph store Masora reads (`<repo>/.cppgraph/*.graph.db`)
+### 10a. The fingerprint provider — the `cppgraph fingerprints` contract, v1
 
-Masora opens the store read-only and reads it directly (SQLite). This is a
-DECLARED hard coupling, not an accident: cppgraph must provide, and keep
-gated, exactly this.
+Masora consumes the spawned command (`cppgraph fingerprints --repo <path>
+[--symbol <scip-string> ...]`, one JSON document on stdout — the shape is
+pinned in cppgraph's `masora_integration.md` §2) and reads NOTHING else:
+masora never opens `<repo>/.cppgraph/*.graph.db`, never parses the store
+schema, and gates on no store meta row. The document is the ONLY surface;
+its obligations:
 
-1. **A monotone integer `schema_version` meta row.** Any change to the
-   tables Masora reads bumps it in the same release. Masora gates on it
-   (learned constant, currently 5) and refuses other values with a
-   fail-closed `unknown` on code anchors — never a guess. An unversioned
-   schema change is a cppgraph bug, by the same governance rule as
-   `symbol_format`.
-2. **Stable table shapes for `files`, `symbols`, `edges`, `meta`** — or a
-   `schema_version` bump in the same change. Masora reads: symbol identity
-   strings and their definition coordinates (`files`/`symbols`), the edge
-   set for fingerprints (`edges`), and provenance (`meta`).
-3. **`symbol_format` meta row, monotone, bumped with any change to the
-   symbol identity string shape** (see the identity section above).
-   Masora embeds those strings in event files that persist for years and
-   matches them verbatim; a silent format drift corrupts every future
-   anchor match while old reads still succeed — the bump is the tripwire.
-4. **Verbatim-stable symbol strings across rebuilds.** Re-indexing the
-   same commit must reproduce identical `symbols.symbol` values (up to
-   upstream scip-clang behavior; any change is a `symbol_format` bump).
-5. **Provenance rows in `meta`:** the recorded project root and the
-   indexed commit. Masora uses them to refuse injection for the wrong
-   checkout and to compute the freshness stamp exposed as `graph_commit`
-   in the facts contract (§3).
-6. **Rebuild-level declaration per release** (`versions.json`): when a
-   release changes what the store carries, Masora needs the declared
-   rebuild level (none / store / reindex) to schedule its own
-   re-verification of anchored claims. This document must be told before
-   a release lands, not after.
+1. **A monotone integer `contract_version`.** Any change to the document's
+   shape lands as a new major version, never in place. Masora accepts only
+   the exact version it was learned against (v1) — any other value
+   (including a JSON boolean) makes the provider unavailable with `unknown`
+   on code anchors, never a guess.
+2. **The per-symbol fields masora consumes:** `found` (verbatim SCIP
+   identity match — no fuzzy resolution), `definition_fingerprint` (the
+   §5.4 definition-range hash) and `edge_snapshot` (`edges` + the 1-hop
+   caller ∪ callee `neighbours` map, §12.4). A symbol that matches nothing
+   is `found: false` — masora treats it as `not_found`, no fingerprint is
+   guessed. The hash math is byte-for-byte pinned on the cppgraph side
+   (parity tests against this contract's definitions).
+3. **`symbol_format` rides the contract** — a monotone integer bumped with
+   any change to the symbol identity string shape. Masora embeds those
+   strings in event files that persist for years and matches them
+   verbatim; a document carrying anything but the learned constant makes
+   the provider unavailable (`unknown` shadows, `W-IDX-GRAPH` naming the
+   seen format). Changing the format without the bump is a cppgraph bug —
+   a silent drift would let reads succeed while old anchors mismatch.
+4. **Provenance fields:** `graph_source_commit` (the indexed commit) and
+   `repo_head` (the asking checkout's HEAD) — masora keeps the §5.2
+   currency POLICY (the graph must be at HEAD; the refusal is wholesale,
+   once per registry) but derives both FACTS from the document, never from
+   store meta. `graph_behind_head` accompanies them.
+5. **Fail-closed spawn behavior:** no usable graph, a missing/non-git repo,
+   or any error the command cannot answer honestly ⇒ non-zero exit with
+   NOTHING on stdout; the caller treats any non-zero exit, timeout or
+   unparsable output as provider-unavailable (`unknown`), never a guessed
+   fingerprint. The expected budget is 2 s wall-clock.
+6. **Read-only throughout** — the spawn touches nothing in the checkout or
+   the store.
+7. **The `--json` query documents for resolution and replay** (schema:1,
+   CLI_REFERENCE `--json` section): `find <query> --json` carries
+   `match_state` (`none`/`unique`/`multiple`) with the exact
+   `unique_symbol` / flat exact-identity `candidates` — masora's write-time
+   anchor resolution; `callers <symbol> --json --full-symbols
+   --no-exclude-tests` / `callees …` carry the bounded identity lists (plus
+   `truncated`/`total`) masora compares a structural claim's recorded
+   `proof_query` against. Query-level misses ARE schema:1 documents with
+   exit 1; an infrastructure error exits non-zero with NOTHING on stdout —
+   masora treats anything but a parsed schema:1 document as provider-
+   unavailable, never a guess.
+
+Consequence: the store schema (tables, `schema_version` meta row) is
+cppgraph-internal and no longer a masora compatibility surface — it can
+change in any cppgraph release without a masora-side gate update.
 
 ### 10b. The `masora facts` spawn side
 
@@ -584,8 +601,8 @@ gated, exactly this.
    rendering or budget rule that hurts is negotiated here, never worked
    around silently on the cppgraph side.
 
-If any of 1–6 cannot hold for a planned change, the obligation is to
+If any of 1–7 cannot hold for a planned change, the obligation is to
 record the break in THIS document first (an amendment naming the new
-version and the migration), so Masora can ship its gate update in the
-same window. The fallback is not silence: it is every code anchor of
+`contract_version` and the migration), so Masora can ship its gate update in
+the same window. The fallback is not silence: it is every code anchor of
 every Masora base degrading to `unknown`.

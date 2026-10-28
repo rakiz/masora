@@ -4,14 +4,23 @@ and base fetch — NO real network, NO real gh)."""
 from __future__ import annotations
 
 import sqlite3
+import subprocess
 from pathlib import Path
 
 import pytest
-from helpers import ULID_L1, make_claim, write_event, write_graph_db
+from helpers import (
+    ULID_L1,
+    fingerprint_doc,
+    install_stub_cppgraph,
+    install_stub_graph,
+    make_claim,
+    write_event,
+)
 
 from masora import doctor
 from masora.cli import main
 from masora.index import build_index, index_db_path
+from masora.sync import git_env
 
 REMOTE = "git@github.internal:org/knowledge.git"
 CODE_REMOTE = "https://github.internal/org/proj.git"
@@ -237,7 +246,7 @@ def test_doctor_graph_absent_is_a_warn(home, clone, capsys):
     assert "cppgraph is optional" in out
 
 
-def test_doctor_graph_current_is_ok_and_behind_is_a_warn(home, clone, capsys):
+def test_doctor_graph_current_is_ok_and_behind_is_a_warn(home, clone, capsys, stub_bin):
     configure(home)
     repo = home / "code"
     repo.mkdir()
@@ -270,32 +279,61 @@ def test_doctor_graph_current_is_ok_and_behind_is_a_warn(home, clone, capsys):
         ["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
     ).stdout.strip()
     build_index(clone, repo, no_cppgraph=True)
-    write_graph_db(
-        repo / ".cppgraph" / "repo.graph.db",
-        commit=head,
-        symbols={"scip-clang cxx . . f": ("src/a.cpp", 1, 1)},
-        calls=[],
-    )
+    install_stub_graph(stub_bin, repo, head, {"scip-clang cxx . . f": ("src/a.cpp", 1, 1)}, [])
     code = main(["doctor"])
     assert code == 0
     out = capsys.readouterr().out
-    assert "OK: cppgraph graph store" in out
+    assert "OK: the `cppgraph fingerprints` spawn serves this checkout" in out
 
     # a graph indexed at another commit warns (report-only — cppgraph is a
     # separate tool), never fails
-    write_graph_db(
-        repo / ".cppgraph" / "behind.graph.db",
-        commit="0" * 40,
-        symbols={"scip-clang cxx . . f": ("src/a.cpp", 1, 1)},
-        calls=[],
-    )
     (repo / ".cppgraph" / "behind.graph.db").touch()
     import os
 
     os.utime(repo / ".cppgraph" / "behind.graph.db", (2_000_000_000, 2_000_000_000))
+    install_stub_cppgraph(stub_bin, fingerprint_doc(repo, "0" * 40, {}, []))
     buffer_code = main(["doctor"])
     assert buffer_code == 0
-    assert "WARN: the graph store" in capsys.readouterr().out
+    assert "WARN: the graph is indexed at" in capsys.readouterr().out
+
+
+def test_doctor_null_graph_commit_reports_ok_without_crashing(home, clone, capsys, stub_bin):
+    """The contract allows graph_source_commit: null (the spawn answered but
+    cannot name the indexed commit): the OK message guards the null — the
+    never-raise invariant holds, and no commit is claimed."""
+    configure(home)
+    repo = home / "code"
+    repo.mkdir()
+    (repo / "src").mkdir()
+    (repo / "src" / "a.cpp").write_text("int f() { return 1; }\n", encoding="utf-8")
+    subprocess.run(["git", "init", "-b", "main", str(repo)], capture_output=True, check=True)
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], capture_output=True, check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t.invalid",
+            "commit",
+            "-m",
+            "src",
+        ],
+        capture_output=True,
+        check=True,
+        env=git_env(),
+    )
+    build_index(clone, repo, no_cppgraph=True)
+    install_stub_graph(
+        stub_bin, repo, None, {"scip-clang cxx . . f": ("src/a.cpp", 1, 1)}, [], mode="nocommit"
+    )
+    code = main(["doctor"])
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "OK: the `cppgraph fingerprints` spawn serves this checkout" in out
+    assert "graph indexed at" not in out
 
 
 def test_doctor_mutates_nothing(home, clone):

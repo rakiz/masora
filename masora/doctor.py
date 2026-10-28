@@ -6,7 +6,9 @@ no FAIL, 1 when any FAIL fires; WARNs never fail. The only network access is
 the read-only `git fetch origin` of each configured base — every spawn goes
 through `sync.run_git`/`sync.git_env` with the M4 timeouts. The gh auth check
 and the base fetch are injectable module-level callables so tests stay
-hermetic (the same seam idiom as `status.fetch_latest_release`).
+hermetic (the same seam idiom as `status.fetch_latest_release`). The
+cppgraph check spawns `cppgraph fingerprints` (read-only) and reports what
+the contract document answers — masora never opens the graph store.
 """
 
 from __future__ import annotations
@@ -320,28 +322,35 @@ def _check_graph(repo: Path) -> int:
             " (cppgraph is optional)",
             "re-index the code repo with cppgraph",
         )
-    head = providers.repo_head(repo)
-    graph_db = providers.discover_graph_db(repo)
-    if graph_db is None:
+    if providers.discover_graph_db(repo) is None:
         return _report(
             WARN,
             f"no graph.db under {graph_dir} — code anchors report unknown",
             "re-index the code repo with cppgraph",
         )
-    handle = providers.open_graph(graph_db)
-    if handle is None:
+    doc = providers.fingerprint_document(repo)
+    if doc is None:
         return _report(
             WARN,
-            f"the graph store {graph_db} is unreadable — code anchors report unknown",
-            "re-index the code repo with cppgraph",
+            "the `cppgraph fingerprints` spawn cannot serve this checkout (binary absent"
+            " from PATH, non-zero exit, or an unparseable contract document) — code anchors"
+            " report unknown",
+            "re-index the code repo with cppgraph (and check the cppgraph install)",
         )
-    source_commit = handle.source_commit
-    handle.conn.close()
-    if head is not None and source_commit and source_commit != head:
+    source_commit = doc.get("graph_source_commit")
+    head = doc.get("repo_head")
+    if source_commit and head and source_commit != head:
         return _report(
             WARN,
-            f"the graph store {graph_db} is indexed at {source_commit[:12]} but the repo"
-            f" HEAD is {head[:12]} — code anchors report unknown",
+            f"the graph is indexed at {source_commit[:12]} but the repo HEAD is {head[:12]}"
+            " — code anchors report unknown",
             "re-index the code repo with cppgraph",
         )
-    return _report(OK, f"cppgraph graph store {graph_db} is current with HEAD")
+    # the contract allows a null graph_source_commit (the spawn answered but
+    # cannot name the indexed commit): report OK without claiming a commit —
+    # the message must never crash on the null
+    indexed = f" (graph indexed at {source_commit[:12]})" if source_commit else ""
+    return _report(
+        OK,
+        f"the `cppgraph fingerprints` spawn serves this checkout{indexed} and is current with HEAD",
+    )

@@ -161,7 +161,7 @@ def test_init_git_failure_is_a_clean_error(
     masora_home: Path, tmp_path: Path, monkeypatch, capsys
 ) -> None:
     empty = tmp_path / "empty-gitconfig"
-    empty.write_text("", encoding="utf-8")
+    empty.write_text("[user]\n    useConfigOnly = true\n", encoding="utf-8")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(empty))
     monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
     for name in (

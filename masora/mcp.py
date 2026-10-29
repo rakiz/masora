@@ -342,6 +342,14 @@ def _tool_note(args: dict) -> str:
     anchor_refs = _opt_strlist(args, "anchors")
     questions = _opt_strlist(args, "questions")
     keywords = _opt_strlist(args, "keywords")
+    # `evidence` on a claim: the layer-2 fix-reference carrier (FORMAT.md's
+    # `evidence` row, docs/FORMAT_AMENDMENT_LAYER2.md §6) — passed through as
+    # given, the schema refuses it on every layer-1 claim (E-LAYER2-SCHEMA).
+    evidence = _opt_strlist(args, "evidence")
+    if evidence and any("\n" in item for item in evidence):
+        raise WriteError(
+            Diag("error", E_MCP_ARGS, "argument 'evidence' items must be single-line strings")
+        )
     # Layer-2 marking (docs/FORMAT_AMENDMENT_LAYER2.md): passed through as
     # given — the schema validation (all-or-nothing, enums, the structural
     # rejection) refuses an incomplete marking at the post-check, so a
@@ -424,6 +432,9 @@ def _tool_note(args: dict) -> str:
         data["questions"] = questions
     if keywords:
         data["keywords"] = keywords
+    # empty/absent evidence = null (the field is simply not written)
+    if evidence:
+        data["evidence"] = evidence
     if layer2_args:
         data.update(layer2_args)
         # `layer: 2` is implied when the full provenance block is given — the
@@ -1300,6 +1311,14 @@ TOOLS = [
                 "reprocase": _str(
                     description="layer-2, optional: the reprocase reference — indexed, never resolved"
                 ),
+                "evidence": {
+                    "type": "array",
+                    "items": _str(description="a fix-reference line: commit, PR, test name, URL"),
+                    "description": "the layer-2 fix-reference carrier (FORMAT.md `evidence` row,"
+                    " docs/FORMAT_AMENDMENT_LAYER2.md §6): non-empty single-line strings recorded"
+                    " verbatim; allowed ONLY on a layer-2 claim (the five-block marking) — refused"
+                    " with E-LAYER2-SCHEMA otherwise; omit or pass [] for none",
+                },
             },
             ["statement", "summary", "repo_root"],
             description=(
@@ -1308,7 +1327,8 @@ TOOLS = [
                 f" tight — above {STATEMENT_MAX} characters the sync-time stacking audit refuses"
                 " publication by default, E-SYNC-STACKED), questions (optional, 1-5) are the reader queries this claim"
                 " answers and keywords (optional, 1-10) are the alternate vocabulary a query"
-                " might use; content is written in English (base event files are pushed"
+                " might use; evidence (optional) is the layer-2 fix-reference carrier only —"
+                " on a layer-1 claim it is refused (E-LAYER2-SCHEMA); content is written in English (base event files are pushed"
                 " content). Prefer atomic claims — split multi-part knowledge into several"
                 " notes (a block claim is all-or-nothing to verify, to stale and to refute)."
                 " Resolve symbol identities with the code graph (cppgraph find/explain) first;"

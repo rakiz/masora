@@ -458,6 +458,67 @@ def test_note_llm_name_and_effort_from_tool_params(server, code_repo, base):
     assert data["effort"] == "high"
 
 
+LAYER2_MARKING = {
+    "origin": "redwood-bf-triage",
+    "entry_kind": "known_issue",
+    "task_id": "BF-1234",
+    "revision": "r2026.40.1",
+    "error_class": "index-stale",
+}
+
+
+def test_note_evidence_rides_a_layer2_claim(server, code_repo, base):
+    """The MCP note surface must transmit `evidence` (the layer-2 fix-reference
+    carrier, docs/FORMAT_AMENDMENT_LAYER2.md §6): written lines land verbatim
+    in the event file (previously only schema.py accepted it)."""
+    repo, _head = code_repo
+    server.ready()
+    text, is_error = server.tool(
+        "note",
+        note_args(
+            repo,
+            base,
+            **LAYER2_MARKING,
+            evidence=[
+                "fix commit: 9a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b",
+                "PR: org/repo#1234",
+            ],
+        ),
+    )
+    assert is_error is False, text
+    rel = text.splitlines()[0].removeprefix("wrote ")
+    data = load_frontmatter((base / rel).read_text(encoding="utf-8"), rel)
+    assert data["layer"] == 2
+    assert data["evidence"] == [
+        "fix commit: 9a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b",
+        "PR: org/repo#1234",
+    ]
+    assert check_base(base).errors == []
+
+
+def test_note_evidence_on_a_layer1_claim_is_refused(server, code_repo, base):
+    """Pin the layer-1 refusal through the note surface (not just schema-level):
+    E-LAYER2-SCHEMA and nothing written."""
+    repo, _head = code_repo
+    server.ready()
+    text, is_error = server.tool("note", note_args(repo, base, evidence=["fix commit: abc"]))
+    assert is_error is True
+    assert "E-LAYER2-SCHEMA" in text
+    assert not list(base.rglob("*.md"))
+
+
+def test_note_empty_evidence_list_writes_no_field(server, code_repo, base):
+    """Empty/absent evidence = null: an empty list writes no `evidence` field."""
+    repo, _head = code_repo
+    server.ready()
+    text, is_error = server.tool("note", note_args(repo, base, evidence=[]))
+    assert is_error is False, text
+    rel = text.splitlines()[0].removeprefix("wrote ")
+    data = load_frontmatter((base / rel).read_text(encoding="utf-8"), rel)
+    assert "evidence" not in data
+    assert check_base(base).errors == []
+
+
 def test_note_effort_on_human_source_refused(server, code_repo, base):
     repo, _head = code_repo
     server.ready()

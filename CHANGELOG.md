@@ -64,6 +64,15 @@
   `masora/status.py`, `masora/doctor.py`, FORMAT.md §4/§5.1/§7.3, SPEC.md,
   docs/TROUBLESHOOTING.md, tests/.)
 
+- **MCP `note` exposes `evidence` (follow-up to the layer-2 amendment)** — the
+  tool's inputSchema gains an optional `evidence` array of non-empty
+  single-line strings (the layer-2 fix-reference carrier, FORMAT.md's
+  `evidence` row), and the write path carries it into the claim event;
+  empty/absent writes no field. Allowed only on a layer-2 claim — a layer-1
+  note carrying it is refused with `E-LAYER2-SCHEMA` (the existing schema
+  validation, now pinned through the MCP surface).
+  (`masora/mcp.py`, tests/test_mcp.py.)
+
 ### Added
 
 - **Layer 2: the redwood event/cause knowledge layer**

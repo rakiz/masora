@@ -2303,10 +2303,10 @@ def test_replay_proof_unavailable_registry_takes_the_two_step_branch():
     server-level drill is impossible by construction — an unanchored
     structural claim is schema-rejected (E-ANCHOR), and an anchored one needs
     the graph for fingerprints first (E-MCP-GRAPH)."""
-    from masora import providers
+    from masora import cppgraph
     from masora.mcp import _replay_proof
 
-    registry = providers.cppgraph_registry(Path("/nowhere"), no_cppgraph=False)
+    registry = cppgraph.cppgraph_registry(Path("/nowhere"), no_cppgraph=False)
     assert registry.available is False
     outcome, evidence, refusal = _replay_proof(registry, make_proof_query())
     assert outcome == "unavailable"
@@ -2526,7 +2526,7 @@ def test_recheck_unavailable_provider_both_verdicts_take_the_two_step(
     stub registry whose fingerprints still serve the claim's anchors while
     the replay itself reports `unavailable` (the found-but-stale store
     case)."""
-    from masora import providers
+    from masora import cppgraph
     from masora.mcp import _tool_recheck
 
     repo, _head = code_repo
@@ -2550,7 +2550,7 @@ def test_recheck_unavailable_provider_both_verdicts_take_the_two_step(
             return next(a.snapshot for a in self._claim.anchors if a.identity == identity)
 
         def replay(self, _tool, _args, _expect):
-            return providers.ReplayResult("unavailable")
+            return cppgraph.ReplayResult("unavailable")
 
         def close(self):
             pass
@@ -2564,9 +2564,9 @@ def test_recheck_unavailable_provider_both_verdicts_take_the_two_step(
     uid = note_text.splitlines()[1].split()[1]
     claim = records(base)[uid]
 
-    real_registry = providers.cppgraph_registry
+    real_registry = cppgraph.cppgraph_registry
     monkeypatch.setattr(
-        providers, "cppgraph_registry", lambda _repo: UnavailableReplayRegistry(claim)
+        cppgraph, "cppgraph_registry", lambda _repo: UnavailableReplayRegistry(claim)
     )
 
     text = _tool_recheck(
@@ -2597,7 +2597,7 @@ def test_recheck_unavailable_provider_both_verdicts_take_the_two_step(
     data = load_frontmatter((base / rel).read_text(encoding="utf-8"), rel)
     assert data["kind"] == "doubt"
     assert any("proof not replayed" in line for line in data["evidence"])
-    monkeypatch.setattr(providers, "cppgraph_registry", real_registry)
+    monkeypatch.setattr(cppgraph, "cppgraph_registry", real_registry)
 
 
 def test_recheck_semantic_claim_no_replay(server, code_repo, base):

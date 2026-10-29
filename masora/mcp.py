@@ -16,7 +16,7 @@ import json
 import sys
 from pathlib import Path
 
-from . import providers, schema
+from . import cppgraph, schema
 from .audit import STATEMENT_MAX
 from .checker import _parse_event_file, discover_event_files
 from .diagnostics import (
@@ -176,7 +176,7 @@ def _refuse_human_source(args: dict) -> None:
 
 
 def _require_head(repo_root: Path, kind: str) -> str:
-    head = providers.repo_head(repo_root)
+    head = cppgraph.repo_head(repo_root)
     if head is None:
         raise WriteError(
             Diag(
@@ -188,9 +188,9 @@ def _require_head(repo_root: Path, kind: str) -> str:
     return head
 
 
-def _open_registry(repo_root: Path) -> providers.CppgraphRegistry:
+def _open_registry(repo_root: Path) -> cppgraph.CppgraphRegistry:
     """A graph registry serving fingerprints, or `E-MCP-GRAPH` (re-index, §5.2)."""
-    registry = providers.cppgraph_registry(repo_root)
+    registry = cppgraph.cppgraph_registry(repo_root)
     if not registry.available:
         reason = registry.reason or (
             f"no cppgraph graph store found under {repo_root}/.cppgraph — re-index with cppgraph"
@@ -201,7 +201,7 @@ def _open_registry(repo_root: Path) -> providers.CppgraphRegistry:
     return registry
 
 
-def _resolve_anchors(registry: providers.CppgraphRegistry, refs: list[str]) -> list[dict]:
+def _resolve_anchors(registry: cppgraph.CppgraphRegistry, refs: list[str]) -> list[dict]:
     """Resolve anchor refs to code anchors with write-time fingerprints + snapshots (§10.2)."""
     anchors = []
     for ref in refs:
@@ -567,7 +567,7 @@ def _tool_verify(args: dict) -> str:
 
 
 def _replay_proof(
-    registry: providers.CppgraphRegistry, proof_query: dict | None
+    registry: cppgraph.CppgraphRegistry, proof_query: dict | None
 ) -> tuple[str | None, str | None, Diag | None]:
     """Replay a structural claim's proof_query (DESIGN-replay-recheck-same-as.md §2.3a).
 
@@ -612,7 +612,7 @@ def _replay_proof(
 
 
 def _fresh_anchor_evidence(
-    registry: providers.CppgraphRegistry, claim
+    registry: cppgraph.CppgraphRegistry, claim
 ) -> tuple[dict, str | None, str | None, str | None, Diag | None]:
     """Fresh evidence for one claim, shared by `verify` and `recheck`.
 
@@ -631,7 +631,7 @@ def _fresh_anchor_evidence(
         try:
             current = registry.fingerprints("code", anchor.identity)
             snapshot = registry.edges("code", anchor.identity)
-        except providers.ProviderUnavailable as exc:
+        except cppgraph.ProviderUnavailable as exc:
             # The spawn broke mid-verify (the probe succeeded): refusing on
             # E-MCP-DRIFT would misread unavailability as drift; the honest
             # surface is the provider error (E-MCP-GRAPH, nothing written).
@@ -683,7 +683,7 @@ def _tool_targeted(kind: str, args: dict) -> str:
     target, lineage = _resolve_target(base_dir, parsed, target_id, kind, wants, envs)
 
     graph_commit = None
-    registry = providers.cppgraph_registry(repo_root)
+    registry = cppgraph.cppgraph_registry(repo_root)
     try:
         graph_commit = registry.graph_commit if registry.available else None
     finally:

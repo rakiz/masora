@@ -16,7 +16,7 @@ from helpers import (
 )
 
 from masora.cli import main
-from masora.providers import cppgraph_registry
+from masora.cppgraph import cppgraph_registry
 from masora.sync import git_env
 
 CLAIM_V1 = "2026-09/x/01J8Z3K0000000000000000000.claim.md"

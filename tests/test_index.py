@@ -29,6 +29,7 @@ from helpers import (
 
 from masora.cli import main
 from masora.config import bases_root, indexes_root
+from masora.cppgraph import cppgraph_registry
 from masora.diagnostics import E_IDX_CORRUPT
 from masora.fold import Event
 from masora.index import (
@@ -45,7 +46,6 @@ from masora.index import (
     search_symbol,
     search_symbol_capped,
 )
-from masora.providers import cppgraph_registry
 from masora.resolve import AnchorData, VersionData, resolve_lineage
 from masora.sync import git_env
 

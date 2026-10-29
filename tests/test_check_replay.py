@@ -31,7 +31,7 @@ from helpers import install_stub_graph, make_claim, make_verify, write_event
 
 from masora.checker import check_base
 from masora.cli import main
-from masora.providers import CppgraphRegistry
+from masora.cppgraph import CppgraphRegistry
 from masora.sync import git_env
 
 SYM_A = "scip-clang cxx . . mongo/Engine#start()."

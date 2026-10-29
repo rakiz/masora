@@ -19,10 +19,15 @@ cppgraph can render the context — **Masora evaluates, cppgraph renders**.
 The integration contract (SPEC.md line 20,
 quoted verbatim):
 
-> Anchor providers must be pluggable; v1 anchors are `code` only (FORMAT.md:133 —
-> `provider` is `code` only in v1; the `file`/`url` kinds stay reserved for
-> later); cppgraph integration must be optional (without it, nothing changes
-> for cppgraph): Masora exposes an index cppgraph can read to inject facts.
+> Anchor pluggability is the injection seam, not a file-level abstraction:
+> `resolve.py` receives fingerprints/edge snapshots as injected callables
+> (how tests stub cppgraph), and the concrete connector is one file per
+> neighbor named after it (`masora/cppgraph.py`) — a second anchor provider
+> gets its own file the day it exists. v1 anchors are `code` only
+> (FORMAT.md:133 — `provider` is `code` only in v1; the `file`/`url` kinds
+> stay reserved for later); cppgraph integration must be optional (without
+> it, nothing changes for cppgraph): Masora exposes an index cppgraph can
+> read to inject facts.
 
 So: cppgraph MAY attach Masora facts to its responses when a Masora
 installation covers the checkout it is looking at. Without Masora installed,

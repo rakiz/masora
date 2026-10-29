@@ -16,7 +16,7 @@ postponed), SPEC.md:15-16/20/25/46-48, docs/TROUBLESHOOTING.md `W-REPLAY`
 row, docs/CPPGRAPH_INTEGRATION.md (facts contract versioning),
 `masora/diagnostics.py`, `masora/checker.py:133` (today's W-REPLAY),
 `masora/mcp.py:496-521` (today's honest two-step in `_tool_verify`),
-`masora/providers.py` (existing `CppgraphRegistry`/`GraphHandle`),
+`masora/cppgraph.py` (existing `CppgraphRegistry`/`GraphHandle`),
 `masora/index.py:42` (index SCHEMA_VERSION), `masora/compact.py` (witness
 selection), and the fold oracle `tests/test_fold_bruteforce.py`.
 
@@ -76,7 +76,7 @@ Three items, one theme:
   its summary (`checker.py:481`).
 - `_tool_verify` (`mcp.py:496-521`) appends the honest "proof not replayed"
   evidence line on a structural target and never executes the query.
-- `masora/providers.py` already opens the cppgraph graph store
+- `masora/cppgraph.py` already opens the cppgraph graph store
   (`CppgraphRegistry`, `GraphHandle`, `discover_graph_db`) and serves
   `fingerprints` / `edges`; it refuses a graph behind HEAD at write time.
 
@@ -158,7 +158,7 @@ class ReplayProvider(Protocol):
               #        | "unavailable" | "unsupported") + normalized result set
 ```
 
-Implemented in `masora/providers.py` next to `CppgraphRegistry` (a `replay`
+Implemented in `masora/cppgraph.py` next to `CppgraphRegistry` (a `replay`
 method on the registry; the `Protocol` is the seam a future non-cppgraph
 provider implements). Registry opening reuses the existing
 `discover_graph_db` / behind-HEAD refusal, so replay inherits the same

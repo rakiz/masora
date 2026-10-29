@@ -10,6 +10,24 @@
 
 ### Changed
 
+- **`masora/providers.py` renamed to `masora/cppgraph.py` — the generic
+  "pluggable provider" framing is dropped (mechanical, zero behavior
+  change)**: the module owns ONLY the cppgraph spawn registry
+  (fingerprints/find/callers/callees spawns, `ProviderUnavailable`,
+  `Resolution`/`ReplayResult`, `CppgraphRegistry`), per the workspace
+  convention — one file per neighbor, named after it (cppgraph has
+  `masora.py` + `redwood.py`, redwood has `cppgraph.go` + `masora.go`).
+  Pluggability is the injection seam in `resolve.py` (fingerprints/edge
+  snapshots as injected callables — how tests stub cppgraph), not a
+  file-level abstraction; a second anchor provider gets its own file the day
+  it exists. SPEC.md's "anchor providers must be pluggable" line amended
+  accordingly; all importers (`index`, `explain`, `mcp`, `doctor`, `facts`,
+  `cli`, `replay`) and the test suite (`test_providers.py` →
+  `test_cppgraph.py`) updated; no test semantics changed.
+  (masora/cppgraph.py, masora/index.py, masora/doctor.py, masora/facts.py,
+  masora/explain.py, masora/mcp.py, masora/cli.py, masora/replay.py,
+  SPEC.md, docs/ARCHITECTURE.md, docs/DESIGN-replay-recheck-same-as.md,
+  TODO.md, tests/.)
 - **The `code` anchor provider consumes the `cppgraph fingerprints` spawn;
   the direct graph-store reads are gone** — masora no longer opens
   `<repo>/.cppgraph/*.graph.db` anywhere (the provider, the staleness axis

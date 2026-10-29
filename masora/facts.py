@@ -63,7 +63,7 @@ import json
 import sys
 from pathlib import Path
 
-from . import providers
+from . import cppgraph
 from .diagnostics import E_FACTS_NO_BASE, E_FACTS_NOINDEX, E_IDX_REPO, Diag
 from .index import IndexingError, _open_index, index_db_path, index_stale
 from .write import WriteError, auto_base, origin_state
@@ -320,7 +320,7 @@ def _facts(repo: Path, symbols: list[str] | None) -> dict:
     presence_hint = PRESENCE_HINT if not facts and lineages_examined == 0 else None
     return {
         "contract_version": contract_version,
-        "repo_head": providers.repo_head(repo),
+        "repo_head": cppgraph.repo_head(repo),
         "graph_commit": meta.get("graph_commit") or None,
         "stale_warning": stale,
         "lineages_examined": lineages_examined,

@@ -9,6 +9,7 @@ from pathlib import Path
 
 from .checker import check_base
 from .compact import run as run_compact
+from .cppgraph import cppgraph_registry, discover_graph_db
 from .diagnostics import (
     E_IDX_QUERY,
     E_KEYED_LAYER,
@@ -38,7 +39,6 @@ from .index import (
 from .init import run as run_init
 from .mcp import PROTOCOL_VERSION, _tool_recheck
 from .mcp import serve as run_mcp
-from .providers import cppgraph_registry, discover_graph_db
 from .replay import (
     replay_diags,
     replay_state_by_lineage,

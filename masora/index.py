@@ -766,7 +766,7 @@ def build_index(
     """Full rebuild from the base tree; raises IndexingError on unusable inputs.
 
     Without injected registries the defaults ship the `file` provider plus the
-    `code` provider from `masora/providers.py` (the `cppgraph fingerprints`
+    `code` provider from `masora/cppgraph.py` (the `cppgraph fingerprints`
     spawn; `no_cppgraph` forces file-only). The graph's indexed commit is
     exposed on the result and in the index meta (MASORA_DESIGN.md §5.2).
     """
@@ -774,7 +774,7 @@ def build_index(
         raise IndexingError(
             Diag("error", E_IDX_REPO, f"--repo path is not an existing directory: {repo}")
         )
-    from .providers import repo_head
+    from .cppgraph import repo_head
 
     db = db_path if db_path is not None else index_db_path(base_dir, repo)
     check = check_base(base_dir)
@@ -789,7 +789,7 @@ def build_index(
     graph_db: Path | None = None
     registry = None
     if fingerprints is None:
-        from .providers import ProviderUnavailable, cppgraph_registry
+        from .cppgraph import ProviderUnavailable, cppgraph_registry
 
         registry = cppgraph_registry(repo, no_cppgraph=no_cppgraph)
         if registry.available:
@@ -940,7 +940,7 @@ def _stale_reason(
     db: Path, base_dir: Path, repo: Path | None = None
 ) -> tuple[bool | None, str | None]:
     stored = _stored_meta(db)
-    from .providers import discover_graph_db, fingerprint_document, repo_head
+    from .cppgraph import discover_graph_db, fingerprint_document, repo_head
 
     checks: list[tuple[bool, str]] = []
     current_base = _base_head(base_dir)

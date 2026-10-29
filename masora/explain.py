@@ -23,11 +23,11 @@ from pathlib import Path
 
 from . import gitctx, resolve
 from .checker import _parse_event_file, check_base, discover_event_files
+from .cppgraph import CppgraphRegistry, ProviderUnavailable, cppgraph_registry
 from .diagnostics import E_EXPLAIN_UNKNOWN, Diag
 from .fold import Event, fold_lineage, resolve_activity
 from .frontmatter import load_frontmatter
 from .index import file_fingerprint_provider
-from .providers import CppgraphRegistry, ProviderUnavailable, cppgraph_registry
 from .resolve import AnchorData, VersionData, compose_outcomes, resolve_lineage
 from .schema import EventRecord
 

@@ -569,7 +569,7 @@ and adds FTS5 search. Section references are to MASORA_DESIGN.md.
   lines and full-line `//`/`#` comments dropped, whitespace runs collapsed; an
   unterminated `/*` is content. Inline `//` is not stripped (`//` occurs in
   URLs/strings mid-line).
-- **`code` provider** (`masora/providers.py`): fingerprints code anchors by
+- **`code` provider** (`masora/cppgraph.py`): fingerprints code anchors by
   spawning `cppgraph fingerprints --repo <path> [--symbol <scip> ...]` — one
   versioned JSON document (contract v1) whose per-symbol entries carry
   `found`, the definition fingerprint and the edge snapshot (`edges` + 1-hop
@@ -780,7 +780,7 @@ context per call — the server does no repo discovery):
 
 | Tool | Params | Behaviour |
 |---|---|---|
-| `note` | `statement`, `summary`, `repo_root`; optional `base`, `anchors[]`, `unanchored`, `unanchored_reason`, `class`, `proof_query`, `source` (`human`\|`llm` — `graph` is not writable via MCP), `name`, `effort` (llm only), `cost_tokens` | Writes the lineage's v1 claim. Anchor refs resolve via the graph provider (exact SCIP match, else case-insensitive substring; `ambiguous`/`not_found` → `E-MCP-ANCHOR`, nothing written — FORMAT.md §6). Fingerprints + snapshots are recorded at write time (`providers.py`); a graph behind HEAD or absent → `E-MCP-GRAPH` (§5.2). Without anchors only an explicit `unanchored: true` + reason writes. `source: human` self-signs `name` from the base repo's `git config user.name` (absent when unset); llm takes `name`/`effort` from the tool params; effort on a non-llm source → `E-PROVENANCE`. |
+| `note` | `statement`, `summary`, `repo_root`; optional `base`, `anchors[]`, `unanchored`, `unanchored_reason`, `class`, `proof_query`, `source` (`human`\|`llm` — `graph` is not writable via MCP), `name`, `effort` (llm only), `cost_tokens` | Writes the lineage's v1 claim. Anchor refs resolve via the graph provider (exact SCIP match, else case-insensitive substring; `ambiguous`/`not_found` → `E-MCP-ANCHOR`, nothing written — FORMAT.md §6). Fingerprints + snapshots are recorded at write time (`cppgraph.py`); a graph behind HEAD or absent → `E-MCP-GRAPH` (§5.2). Without anchors only an explicit `unanchored: true` + reason writes. `source: human` self-signs `name` from the base repo's `git config user.name` (absent when unset); llm takes `name`/`effort` from the tool params; effort on a non-llm source → `E-PROVENANCE`. |
 | `verify` | `id`, `evidence[]`, `repo_root`; optional `base`, `source`, `name`, `effort` | Targets the claim version (a lineage id rides the fold to its displayed version; unknown → `E-MCP-UNKNOWN-ID`). Re-fingerprints the claim's immutable anchor set at verify time — drift → `E-MCP-DRIFT` ("write a new claim version", §6.3); records fresh per-anchor snapshots and `verified_at {commit, graph_commit}`. |
 | `doubt` | `id`, `reason`, `repo_root`; optional `base`, `source`, `evidence[]`, `name`, `effort` | Targets a `.verify` ULID, or a lineage → the active verify of its displayed version; none → `E-MCP-UNKNOWN-ID`. |
 | `undoubt` | same params as `doubt` | Targets the doubt event's ULID only (no lineage form). |

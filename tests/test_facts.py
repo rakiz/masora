@@ -13,9 +13,9 @@ from helpers import OMIT, ULID_L2, make_claim, make_doubt, make_same_as, make_ve
 
 from masora.cli import main
 from masora.config import bases_root
+from masora.cppgraph import cppgraph_registry
 from masora.facts import PRESENCE_HINT, _anchor_leaf
 from masora.index import build_index, index_db_path
-from masora.providers import cppgraph_registry
 from masora.sync import git_env
 
 SYM_A = "scip-clang cxx . . mongo/Engine#start()."

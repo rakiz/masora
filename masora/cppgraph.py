@@ -1,5 +1,10 @@
-"""`code` anchor provider over the public `cppgraph` CLI spawn (FORMAT.md §4;
-MASORA_DESIGN.md §5.2, §5.4, §11, §12.4).
+"""The cppgraph connector — masora's `code` anchor provider over the public
+`cppgraph` CLI spawn (FORMAT.md §4; MASORA_DESIGN.md §5.2, §5.4, §11, §12.4).
+
+Workspace convention: one file per neighbor, named after it — this module owns
+ONLY the cppgraph spawn registry; a second anchor provider would get its own
+file (pluggability lives as the injection seam in resolve.py, not as a
+file-level abstraction).
 
 Three spawn surfaces, all versioned JSON documents on stdout, all never
 touching `<repo>/.cppgraph/*.graph.db` (masora locates the store by name

@@ -1,5 +1,5 @@
 """Tests for the `code` anchor provider over the `cppgraph fingerprints`
-spawn (masora/providers.py; the contract is cppgraph's masora_integration.md
+spawn (masora/cppgraph.py; the contract is cppgraph's masora_integration.md
 §2, v1).
 
 The suite never depends on a real cppgraph install: every test installs a
@@ -21,8 +21,8 @@ from pathlib import Path
 import pytest
 from helpers import fingerprint_doc, install_stub_cppgraph, install_stub_graph
 
-from masora import providers
-from masora.providers import (
+from masora import cppgraph
+from masora.cppgraph import (
     cppgraph_registry,
     discover_graph_db,
     fingerprint_document,
@@ -236,7 +236,7 @@ def test_exec_failure_is_provider_unavailable(stub_bin, tmp_path, monkeypatch):
     def bomb(*args, **kwargs):
         raise OSError("exec format error")
 
-    monkeypatch.setattr(providers.subprocess, "Popen", bomb)
+    monkeypatch.setattr(cppgraph.subprocess, "Popen", bomb)
     registry = cppgraph_registry(repo)
     assert not registry.available
     assert registry.reason is not None and "cannot be executed" in registry.reason
@@ -286,7 +286,7 @@ def test_ambiguous_candidates_report_the_cap(stub_bin, tmp_path):
     registry = cppgraph_registry(repo)
     resolution = registry.resolve("Sym")
     assert resolution.status == "ambiguous"
-    assert len(resolution.candidates) == providers.RESOLVE_CAP
+    assert len(resolution.candidates) == cppgraph.RESOLVE_CAP
     assert resolution.candidates_total == 12
     assert resolution.candidates_total > len(resolution.candidates)
 
@@ -346,7 +346,7 @@ def test_non_zero_exit_degrades_to_unavailable_with_reason(stub_bin, tmp_path):
 def test_timeout_kills_the_process_tree(stub_bin, tmp_path, monkeypatch):
     repo, head = make_repo(tmp_path)
     install_stub_graph(stub_bin, repo, head, SYMBOLS, CALLS, mode="hang")
-    monkeypatch.setattr(providers, "FINGERPRINT_TIMEOUT_S", 0.5)
+    monkeypatch.setattr(cppgraph, "FINGERPRINT_TIMEOUT_S", 0.5)
     start = time.monotonic()
     registry = cppgraph_registry(repo)
     elapsed = time.monotonic() - start
@@ -517,7 +517,7 @@ def test_stdin_is_detached(stub_bin, tmp_path):
 def test_stdout_cap_overflows_to_unavailable(stub_bin, tmp_path, monkeypatch):
     repo, head = make_repo(tmp_path)
     install_stub_graph(stub_bin, repo, head, SYMBOLS, CALLS)
-    monkeypatch.setattr(providers, "STDOUT_CAP_BYTES", 10)
+    monkeypatch.setattr(cppgraph, "STDOUT_CAP_BYTES", 10)
     registry = cppgraph_registry(repo)
     assert not registry.available
     assert registry.reason is not None and "cap" in registry.reason
@@ -533,7 +533,7 @@ def test_mid_spawn_binary_disappears_degrades(stub_bin, tmp_path, monkeypatch):
     empty.mkdir()
     # python3 stays reachable (the stub's shebang needs it); no cppgraph anywhere
     monkeypatch.setenv("PATH", str(empty) + os.pathsep + "/usr/bin")
-    with pytest.raises(providers.ProviderUnavailable):
+    with pytest.raises(cppgraph.ProviderUnavailable):
         registry.fingerprints("code", SYM_B)
     # the successful identity stays cached and serveable
     monkeypatch.setenv("PATH", f"{stub_bin}{os.pathsep}{os.environ.get('PATH', '')}")

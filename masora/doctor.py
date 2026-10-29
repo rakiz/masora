@@ -20,7 +20,7 @@ from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import quote
 
-from . import config, providers
+from . import config, cppgraph
 from .index import (
     SCHEMA_VERSION,
     _stored_meta,
@@ -322,13 +322,13 @@ def _check_graph(repo: Path) -> int:
             " (cppgraph is optional)",
             "re-index the code repo with cppgraph",
         )
-    if providers.discover_graph_db(repo) is None:
+    if cppgraph.discover_graph_db(repo) is None:
         return _report(
             WARN,
             f"no graph.db under {graph_dir} — code anchors report unknown",
             "re-index the code repo with cppgraph",
         )
-    doc = providers.fingerprint_document(repo)
+    doc = cppgraph.fingerprint_document(repo)
     if doc is None:
         return _report(
             WARN,

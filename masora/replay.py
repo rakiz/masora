@@ -26,8 +26,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from .checker import CheckResult, StructuralClaim, diag_sort_key
+from .cppgraph import CppgraphRegistry, ReplayResult
 from .diagnostics import W_REPLAY, W_REPLAY_MISMATCH, Diag
-from .providers import CppgraphRegistry, ReplayResult
 
 EVALUATED = ("match", "mismatch", "not_found")
 

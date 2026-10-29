@@ -8,6 +8,30 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **Exact-identity passthrough accepts the store's bare form (`cxx …`)**:
+  cppgraph's `log-id-lookup` emits identities as the store's verbatim
+  SYMBOL_FORMAT string (`cxx . . $ sym(hash).` — NO `scip-clang ` prefix;
+  a fabricated prefix would break the fingerprints verbatim round-trip),
+  but the resolve path's exactness predicate only accepted `scip*`, so the
+  happy path worked coincidentally via fragment resolution. `_is_exact_identity`
+  now accepts `scip*` OR the bare `cxx ` form (documented why: the store's
+  strings are the anchor identity verbatim, and the fingerprints spawn
+  still verifies them — a wrong identity fails the verbatim match as
+  `not_found`); a scheme-less fragment (`tick`) still resolves via `find`.
+
+- **Fragment resolution targets the graph store explicitly (`--graph`)**:
+  the `cppgraph find`/`callers`/`callees` query spawns auto-discovered the
+  graph from the PROCESS cwd, so an investigation workspace outside the
+  indexed checkout resolved nothing (E-MCP-ANCHOR "not found"). The
+  registry now passes `--graph <newest store under <repo>/.cppgraph/>` —
+  cppgraph's public flag, the store PATH only (masora still never opens
+  the store); no store under the repo fails closed with a stated reason
+  (surfaced through E-MCP-ANCHOR), never a cwd accident. One-file-per-
+  neighbor kept: the path plumbing lives in masora/cppgraph.py.
+  (masora/cppgraph.py, masora/mcp.py, tests/test_cppgraph.py.)
+
 ### Changed
 
 - **`masora/providers.py` renamed to `masora/cppgraph.py` — the generic

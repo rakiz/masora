@@ -157,6 +157,123 @@ def test_exact_identity_passthrough_spawns_no_find(stub_bin, tmp_path):
     assert not any(s.startswith("find") for s in spawns[1:])  # probes + fingerprints only
 
 
+def test_bare_store_identity_passes_through_without_a_find(stub_bin, tmp_path):
+    """cppgraph's log-id-lookup emits identities in the store's BARE form
+    (`cxx . . $ sym(hash).` — no `scip-clang ` prefix; the handoff
+    masora_integration.md §6): exact too. Passthrough, no find spawn — a
+    wrong identity is still caught by the fingerprints verbatim match."""
+    repo, head = make_repo(tmp_path)
+    install_stub_graph(stub_bin, repo, head, SYMBOLS, CALLS, log=True)
+    registry = cppgraph_registry(repo)
+    bare = "cxx . . $ Engine#start(hash)."
+    resolution = registry.resolve(bare)
+    assert resolution is not None and resolution.status == "resolved"
+    assert resolution.identity == bare
+    spawns = (repo / ".cppgraph" / "spawn.log").read_text().splitlines()
+    assert not any(s.startswith("find") for s in spawns[1:])  # probes + fingerprints only
+
+
+def test_bare_identity_reported_not_found_stays_not_found(stub_bin, tmp_path):
+    """Accepting the store's bare form is not a guess: the fingerprints
+    spawn still verifies the identity verbatim, and a found:false document
+    degrades to None (downstream not_found) — never a guessed fingerprint."""
+    repo, head = make_repo(tmp_path)
+    install_stub_graph(stub_bin, repo, head, SYMBOLS, CALLS)
+    registry = cppgraph_registry(repo)
+    assert registry.fingerprints("code", "cxx . . $ Engine#absent(hash).") is None
+    assert registry.edges("code", "cxx . . $ Engine#absent(hash).") is None
+
+
+def test_fragment_resolution_targets_the_store_from_a_foreign_cwd(stub_bin, tmp_path, monkeypatch):
+    """E-MCP-ANCHOR regression: cppgraph auto-discovers the graph from the
+    PROCESS cwd — an investigation workspace outside the checkout would find
+    no graph. The resolver must pass `--graph <store>` explicitly; the stub
+    REFUSES any find without the flag (exit 2: an infrastructure error, never
+    a query miss), so only an explicitly targeted spawn resolves."""
+    repo, head = make_repo(tmp_path)
+    doc = fingerprint_doc(repo, head, SYMBOLS, CALLS)
+    script = f"""#!/usr/bin/env python3
+import json, subprocess, sys
+args = sys.argv[1:]
+if args[0] == 'fingerprints':
+    doc = dict(json.loads({json.dumps(doc)!r}))
+    repo = args[args.index('--repo') + 1]
+    head = subprocess.run(
+        ['git', '-C', repo, 'rev-parse', 'HEAD'], capture_output=True, text=True
+    ).stdout.strip()
+    doc['repo_head'] = head
+    doc['graph_behind_head'] = head == doc['graph_source_commit']
+    print(json.dumps(doc))
+elif args[0] == 'find':
+    if '--graph' not in args:
+        sys.exit(2)
+    query = args[1]
+    matches = [s for s in {list(SYMBOLS)!r} if query.lower() in s.lower()]
+    if not matches:
+        print(json.dumps({{'schema': 1, 'command': 'find', 'match_state': 'none'}}))
+        sys.exit(1)
+    if len(matches) == 1:
+        print(json.dumps({{'schema': 1, 'command': 'find', 'match_state': 'unique',
+                           'unique_symbol': matches[0]}}))
+        sys.exit(0)
+    print(json.dumps({{'schema': 1, 'command': 'find', 'match_state': 'multiple',
+                       'candidates': matches}}))
+    sys.exit(0)
+else:
+    sys.exit(2)
+"""
+    stub = stub_bin / "cppgraph"
+    stub.write_text(script)
+    stub.chmod(0o755)
+    (repo / ".cppgraph" / f"{repo.name}.graph.db").touch()  # the store marker
+    # the investigation workspace lives OUTSIDE the checkout: cwd discovery
+    # cannot reach the graph — only the explicit --graph flag can
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.chdir(workspace)
+    registry = cppgraph_registry(repo)
+    assert registry.available
+    resolution = registry.resolve("Engine#start")
+    assert resolution is not None and resolution.status == "resolved"
+    assert resolution.identity == SYM_A
+
+
+def test_resolve_without_a_store_fails_closed_with_reason(stub_bin, tmp_path):
+    """No `*.graph.db` under the repo: the fragment CANNOT resolve —
+    fail closed with a stated reason (E-MCP-ANCHOR surfaces it), never a
+    cwd accident answering for the checkout."""
+    repo, _head = make_repo(tmp_path)  # .cppgraph/ exists, carries no store
+    registry = cppgraph_registry(repo)
+    assert not registry.available and registry.db is None
+    with pytest.raises(cppgraph.ProviderUnavailable) as excinfo:
+        registry.resolve("Engine#start")
+    assert "no cppgraph graph store" in str(excinfo.value)
+
+
+def test_multiple_stores_target_the_newest(stub_bin, tmp_path, monkeypatch):
+    """Several stores under `.cppgraph/`: the NEWEST answers (cppgraph's
+    newest-wins discovery rule), and its exact path rides the spawn."""
+    repo, head = make_repo(tmp_path)
+    install_stub_graph(stub_bin, repo, head, SYMBOLS, CALLS, log=True)
+    marker = repo / ".cppgraph" / f"{repo.name}.graph.db"
+    older = repo / ".cppgraph" / "older.graph.db"
+    older.touch()
+    now = time.time()
+    os.utime(marker, (now, now))
+    os.utime(older, (now - 1000, now - 1000))
+    assert discover_graph_db(repo) == marker
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.chdir(workspace)
+    registry = cppgraph_registry(repo)
+    resolution = registry.resolve("Engine#start")
+    assert resolution is not None and resolution.status == "resolved"
+    spawns = (repo / ".cppgraph" / "spawn.log").read_text().splitlines()
+    find_lines = [s for s in spawns if s.startswith("find")]
+    assert find_lines and f"--graph {marker}" in find_lines[-1]
+    assert "older.graph.db" not in find_lines[-1]
+
+
 def test_replay_spawns_the_mapped_public_command(stub_bin, tmp_path):
     """The proof replays through `cppgraph callers|callees --json`: the
     identity set is compared against `expect` (test callers INCLUDED, raw

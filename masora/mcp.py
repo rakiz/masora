@@ -205,7 +205,14 @@ def _resolve_anchors(registry: cppgraph.CppgraphRegistry, refs: list[str]) -> li
     """Resolve anchor refs to code anchors with write-time fingerprints + snapshots (§10.2)."""
     anchors = []
     for ref in refs:
-        resolution = registry.resolve(ref)
+        try:
+            resolution = registry.resolve(ref)
+        except cppgraph.ProviderUnavailable as exc:
+            # fail-closed (no store, a mid-write spawn break): the provider's
+            # stated reason IS the anchor error — never a bare "not found"
+            raise WriteError(
+                Diag("error", E_MCP_ANCHOR, f"{exc} — nothing is written (FORMAT.md §6)")
+            ) from None
         if resolution is None or resolution.status == "not_found":
             detail = (
                 f" — {resolution.detail}" if resolution is not None and resolution.detail else ""

@@ -20,7 +20,13 @@ only — the contract documents are the only surface):
   cppgraph, never decomposed.
 - `cppgraph find <query> --json` (schema:1): write-time anchor resolution of
   a fragment — `match_state: none | unique | multiple` with the exact
-  `unique_symbol` / flat exact-identity `candidates`.
+  `unique_symbol` / flat exact-identity `candidates`. The query commands
+  (`find`/`callers`/`callees`) also carry `--graph <store path>`: cppgraph
+  otherwise auto-discovers the graph from the PROCESS cwd, and an
+  investigation workspace outside the checkout would resolve nothing.
+  Governance nuance: masora locates the store by name (`discover_graph_db`)
+  and hands the PATH to cppgraph through its public flag — it still never
+  OPENS the store itself; the documents remain the only content surface.
 - `cppgraph callers|callees <symbol> --json --full-symbols` (schema:1):
   structural-proof replay — the bounded caller/callee identity lists the
   recorded `proof_query` is compared against (test callers INCLUDED, raw
@@ -164,6 +170,15 @@ class CppgraphRegistry:
         None when the registry is unavailable (a spawn failure included —
         the caller reports an unresolvable anchor, never a guessed one).
         """
+        if self.db is None:
+            # fail-closed: with no store bound to this registry there is no
+            # graph to resolve against — a silent None would surface as a
+            # bare E-MCP-ANCHOR "not found" instead of the real reason
+            raise ProviderUnavailable(
+                "no cppgraph graph store found under the code repo's .cppgraph/ directory"
+                f" — fragment {ref!r} has no graph to resolve against"
+                " (re-index with cppgraph)"
+            )
         if self._lookup is None:
             return None
         if _is_exact_identity(ref):
@@ -177,7 +192,7 @@ class CppgraphRegistry:
                 " pass the exact SCIP identity or a name fragment without a leading dash",
             )
         try:
-            doc = _spawn_json(["find", ref])
+            doc = _spawn_json(["find", ref], graph=self.db)
         except ProviderUnavailable:
             return None
         state = doc.get("match_state")
@@ -231,6 +246,7 @@ class CppgraphRegistry:
                     "--limit",
                     str(REPLAY_LIMIT),
                 ],
+                graph=self.db,
             )
         except ProviderUnavailable as exc:
             return ReplayResult("unavailable", detail=str(exc))
@@ -271,12 +287,21 @@ class CppgraphRegistry:
 
 
 def _is_exact_identity(ref: str) -> bool:
-    """True when `ref` IS an exact SCIP identity — it carries the SCIP
-    scheme prefix (`scip-clang …`), the form FORMAT.md records. Such a ref
-    skips fragment resolution and is matched verbatim by the fingerprints
-    spawn; a bare fragment (`tick`, `Engine#start`) goes through
-    `cppgraph find`."""
-    return ref.startswith("scip")
+    """True when `ref` IS an exact identity — it carries a scheme, in one of
+    the two forms exact identities take in the wild:
+
+    - the SCIP form (`scip-clang cxx …`), the form FORMAT.md records; and
+    - the store's BARE form (`cxx . . $ sym(hash).`) — the verbatim
+      SYMBOL_FORMAT string cppgraph's `log-id-lookup` emits, with NO
+      `scip-clang ` prefix (a fabricated prefix would break the
+      fingerprints' verbatim round-trip; cppgraph/masora_integration.md §6).
+
+    Such a ref skips fragment resolution and is matched verbatim by the
+    fingerprints spawn — a wrong identity still fails the verbatim match
+    downstream (`found: false` ⇒ not_found), so accepting the bare form is
+    verified, not guessed. A bare fragment without any scheme (`tick`,
+    `Engine#start`) goes through `cppgraph find`."""
+    return ref.startswith(("scip", "cxx "))
 
 
 def expect_holds(expect: dict, result: frozenset[str]) -> bool:
@@ -344,8 +369,15 @@ def _spawn_document(repo: Path, symbols: list[str], timeout: float) -> dict:
     return document
 
 
-def _spawn_json(args: list[str], timeout: float = FINGERPRINT_TIMEOUT_S) -> dict:
+def _spawn_json(
+    args: list[str], timeout: float = FINGERPRINT_TIMEOUT_S, graph: Path | None = None
+) -> dict:
     """Run a `cppgraph <command> --json` query and return the schema:1 document.
+
+    `graph` (when known) rides the spawn as cppgraph's PUBLIC `--graph`
+    flag: without it cppgraph discovers the store from the process cwd, so a
+    masora process running outside the checkout would query nothing. The
+    flag hands cppgraph a PATH — masora never opens the store itself.
 
     The query-command discipline (CLI_REFERENCE `--json` section): stdout
     only; exit 0 = an answering document, exit 1 = a query-level MISS that
@@ -355,7 +387,8 @@ def _spawn_json(args: list[str], timeout: float = FINGERPRINT_TIMEOUT_S) -> dict
     prints nothing on stdout and is provider-unavailable. Same fail-closed
     treatment for the timeout, the stdout cap, unparsable JSON and a wrong
     `schema`."""
-    stdout, _stderr, returncode = _run_cppgraph([*args, "--json"], timeout)
+    graph_flags = ["--graph", str(graph)] if graph is not None else []
+    stdout, _stderr, returncode = _run_cppgraph([*args, *graph_flags, "--json"], timeout)
     try:
         document = json.loads(stdout)
     except json.JSONDecodeError as exc:

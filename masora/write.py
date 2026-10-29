@@ -489,13 +489,6 @@ def event_relpath(data: dict, base_dir: Path) -> str:
     return f"{month}/{directory}/{data['id']}.{data['kind']}.md"
 
 
-def precheck(base_dir: Path) -> None:
-    """Refuse writing onto a base that already fails `check` (FORMAT.md §6)."""
-    result = check_base(base_dir)
-    if result.errors:
-        raise WriteError(*result.errors)
-
-
 # Credential-shaped content guard (HIGH CONFIDENCE only — a claim legitimately
 # discussing passwords must pass). Deterministic regexes, no dependency.
 _PEM_PRIVATE_KEY_RE = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")

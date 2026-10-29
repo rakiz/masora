@@ -302,7 +302,7 @@ def test_a_freshly_inited_base_passes_the_gate(tmp_path, capsys):
     assert "E-NOT-A-BASE" not in capsys.readouterr().out
 
 
-def test_the_write_path_precheck_refuses_a_non_base(tmp_path):
+def test_the_write_path_refuses_a_non_base(tmp_path):
     from masora.write import WriteError, write_and_check
 
     stranger = tmp_path / "stranger"

@@ -96,10 +96,6 @@ REASON_CLASSES = (
 _REASON_RANK = {label: rank for rank, (_needle, label) in enumerate(REASON_CLASSES)}
 
 
-class HookError(Exception):
-    pass
-
-
 def script_text() -> str:
     """The packaged SessionStart hook script — the single canonical copy."""
     return (resources.files("masora") / "hooks/session_start.py").read_text(encoding="utf-8")

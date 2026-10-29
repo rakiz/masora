@@ -8,6 +8,14 @@
 
 ## [Unreleased]
 
+### Removed
+
+- **Dead code swept (zero callers, verified by AST scan + grep over
+  `masora/`, `tests/`, `scripts/`)**: `write.precheck()` (the write path
+  runs its own `check_base` pre/post checks directly), `hook.HookError`
+  (never raised or caught), and the never-requested `claimed_base`
+  fixture (`tests/conftest.py`). No behavior change; full suite green.
+
 ### Fixed
 
 - **Exact-identity passthrough accepts the store's bare form (`cxx …`)**:

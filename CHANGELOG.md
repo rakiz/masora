@@ -10,6 +10,88 @@
 
 ### Added
 
+- **The `resolve_anchors` MCP tool (dry anchor resolution)** — resolves anchor
+  refs through the SAME step the `note` write path uses at write time
+  (`_resolve_one_anchor`, no parallel logic): each ref reports its resolved
+  SCIP identity, or its refusal — the ambiguous candidates, the not-found
+  reason, and a deterministic did-you-mean when the submitted id is a strict
+  prefix of EXACTLY ONE existing id (a hash truncated while copying from
+  `find`; several or no prefix extensions fail closed with no suggestion,
+  never a fuzzy guess) — one result line per ref in input order, `isError`
+  true when any ref failed alongside the refs that resolved. Nothing is
+  written, nothing is fingerprinted into a note — one call settles a refused
+  note's anchors (`E-MCP-ANCHOR`) without resubmitting the whole payload.
+  Fail-closed on a provider failure: resolution stops at the first break (the
+  remaining refs report nothing, the registry is unusable) and the provider
+  error is raised WITH the refusals already collected, never masking them.
+  The MCP surface is now twelve tools. (`masora/mcp.py`, `masora/cppgraph.py`,
+  docs/AGENT_INSTRUCTIONS.md, masora/skills/masora/SKILL.md,
+  docs/ARCHITECTURE.md, docs/TROUBLESHOOTING.md, tests/.)
+
+### Changed
+
+- **One-pass claim validation: every bad field reports in ONE response** —
+  the claim validations run in a single deterministic, field-ordered pass
+  collecting every field's diagnostics and raising them TOGETHER
+  (`CheckFailure` now carries a diag list, `.diag` staying the first for
+  single-diagnostic consumers — one error per file in `check` output is
+  unchanged); a field's own checks still stop at that field's first failure
+  and `validate_event`'s structural header checks keep their fail-fast raise.
+  Fail-closed unchanged: any collected failure refuses the event and writes
+  nothing. The `note` tool surfaces the pass TOGETHER with the anchor
+  refusals (every bad ref, in ref order), so one resubmission fixes
+  everything; a malformed or absent structural `proof_query` now surfaces as
+  `E-PROOFQUERY` (was a pre-emptive `E-MCP-ARGS` refusal), and a
+  `proof_query` on a non-structural class — dropped by the event builder
+  before the schema sees it — is refused in the schema's own wording.
+  (`masora/schema.py`, `masora/diagnostics.py`, `masora/write.py`,
+  `masora/mcp.py`, docs/ARCHITECTURE.md, tests/.)
+
+- **`note`'s `proof_query` description publishes the compact schema inline** —
+  the inputSchema property now states all four fields exactly (`tool` a
+  registered `cppgraph.<query>` prefix, `args` a non-empty mapping, `expect`
+  with the op set and per-op value types, `provider_version` a non-empty
+  string) so an agent builds a valid proof from the tool listing alone; the
+  op alternation is derived-drift-pinned against `schema.EXPECT_OPS` (a new
+  or removed op breaks the pin until the description moves with it).
+  (`masora/mcp.py`, tests/test_mcp.py.)
+
+- **Version-gate refusals name the outdated binary only when the on-disk
+  version is newer** — `E-VERSION` (a file's `format_version` above every
+  supported major) and `E-IDX-CORRUPT` (a stored index `schema_version` above
+  what this build writes) carry the update-install advice ONLY then; an older
+  or foreign version is just unsupported/unusable and stays a plain refusal.
+  `E-IDX-CORRUPT`'s message is restructured into separate clauses (`index
+  <db> is unusable: <why> — rebuild it with masora index`) and names the
+  exact stored value, with a missing `schema_version` meta row stated
+  explicitly. (`masora/schema.py`, `masora/index.py`,
+  docs/TROUBLESHOOTING.md, tests/.)
+
+- **`E-MCP-GRAPH` refusal names the session owner and the `/mcp reload`
+  step** — every graph refusal (`note`, `verify`, `recheck`) now states that
+  the cppgraph re-index is the session owner's job (run through cppgraph's
+  own tooling, never the agent — the SessionStart hook rebuilds masora's own
+  indexes only) and that the cppgraph MCP server must be reloaded
+  (`/mcp reload`) so the session stops retrying the stale store.
+  (`masora/mcp.py`, docs/TROUBLESHOOTING.md, tests/test_mcp.py.)
+
+- **`W-IDX-STALE` names the SessionStart hook as the rebuild owner** — the
+  MCP `search` warning now reads "the SessionStart hook owns index rebuilds;
+  restart the session to rebuild", while the human-facing CLI keeps the
+  manual `masora index <base-dir> --repo <path>` fallback as its stated
+  remedy. (`masora/mcp.py`, `masora/cli.py`, docs/TROUBLESHOOTING.md,
+  tests/.)
+
+### Fixed
+
+- **`W-REPLAY` "proof replay not wired" is emitted once per check run** — the
+  pre-check's pass-level warning and the post-write one for a structural
+  write collapse into ONE warning carrying the total count, instead of
+  stacking two copies of the same line into the response.
+  (`masora/write.py`, tests/test_write.py.)
+
+### Added
+
 - **Write quality: the decision claim class and the normative-language lint**
   (the maintainer's feedback on recommendations poisoning the verifiability
   lifecycle):

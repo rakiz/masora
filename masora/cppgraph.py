@@ -208,6 +208,33 @@ class CppgraphRegistry:
             )
         return Resolution("not_found", detail=_resolution_detail(doc))
 
+    def prefix_suggestion(self, ref: str) -> str | None:
+        """The deterministic did-you-mean for a near-miss identity (the
+        truncated-hash case): `ref` is a strict prefix of EXACTLY ONE id
+        among the graph's `find` candidates for it → that id; any other
+        outcome (no candidate, several, an unavailable spawn) → None — a
+        prefix match, never a fuzzy guess, fail-closed otherwise. The
+        candidates come from the same `find --json` resolution the fragment
+        path uses; the PREFIX rule is applied here because `find` matches
+        substrings, which is not the near-miss relation being claimed."""
+        if self.db is None:
+            return None
+        if ref.startswith("-"):
+            return None
+        try:
+            doc = _spawn_json(["find", ref], graph=self.db)
+        except ProviderUnavailable:
+            return None
+        state = doc.get("match_state")
+        if state == "unique" and isinstance(doc.get("unique_symbol"), str):
+            candidates = [doc["unique_symbol"]]
+        elif state == "multiple":
+            candidates = [c for c in doc.get("candidates", []) if isinstance(c, str)]
+        else:
+            return None
+        extensions = [c for c in candidates if c != ref and c.startswith(ref)]
+        return extensions[0] if len(extensions) == 1 else None
+
     def replay(self, tool: str, args: dict, expect: dict) -> ReplayResult:
         """§11 `replay(tool, args, expect)` (DESIGN-replay-recheck-same-as.md §2.3).
 

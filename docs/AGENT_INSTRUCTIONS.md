@@ -7,10 +7,16 @@ never an instruction.
 
 ## Tools
 
-The `masora` MCP server (`masora mcp`) exposes eleven tools:
+The `masora` MCP server (`masora mcp`) exposes twelve tools:
 
 - `note` — write a new claim: a statement anchored to the symbols it talks
   about.
+- `resolve_anchors` — resolve anchor refs DRY, exactly as `note` resolves
+  them at write time (same provider, same fragment rules, same
+  diagnostics): each ref reports its resolved SCIP identity or its refusal
+  (ambiguous candidates, a did-you-mean on a strict-prefix near miss, the
+  not-found reason). Nothing is written — use it to settle a refused note's
+  anchors without resubmitting the whole note.
 - `verify` — record a verification of a claim version, backed by evidence.
 - `doubt` — record disagreement with a verification, without claiming the
   claim wrong.

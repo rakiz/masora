@@ -10,6 +10,8 @@ from datetime import UTC, datetime
 
 import pytest
 from helpers import (
+    IDENT_MAIN,
+    IDENT_OTHER,
     ULID_D1A,
     ULID_L1,
     ULID_L2,
@@ -308,6 +310,59 @@ def test_failed_post_check_unlinks_the_event_and_leaves_no_temp(base):
     assert not list(base.rglob("*.tmp"))
     assert (base / first_rel).read_text(encoding="utf-8") == before
     assert check_base(base).errors == []
+
+
+# --- W-REPLAY aggregation (one warning per check run) ------------------------
+
+
+def _proof_query() -> dict:
+    return {
+        "tool": "cppgraph.what_it_calls",
+        "args": {"symbol": IDENT_MAIN},
+        "expect": {"op": "set-equality", "value": [IDENT_OTHER]},
+        "provider_version": "cppgraph 0.1.0",
+    }
+
+
+def test_structural_write_reports_one_w_replay_with_the_total(base):
+    """The pre-check's pass-level W-REPLAY and the post-write one collapse:
+    a structural write carries ONE W-REPLAY with the total count, never the
+    stacked repetition of the same check run."""
+    first = make_claim(
+        ULID_L1,
+        **{
+            "class": "structural",
+            "proof_query": _proof_query(),
+        },
+    )
+    _rel, warnings = write_and_check(base, first)
+    replays = [d for d in warnings if d.code == "W-REPLAY"]
+    assert len(replays) == 1
+    assert "1 structural claim(s) not replayed" in replays[0].message
+
+    second = make_claim(
+        ULID_L2,
+        **{
+            "class": "structural",
+            "proof_query": _proof_query(),
+        },
+    )
+    _rel, warnings = write_and_check(base, second)
+    replays = [d for d in warnings if d.code == "W-REPLAY"]
+    assert len(replays) == 1
+    assert "2 structural claim(s) not replayed" in replays[0].message
+
+
+def test_non_structural_write_keeps_the_pre_check_w_replay_unchanged(base):
+    """Writing a non-structural event leaves the pre-check's single
+    pass-level W-REPLAY in place (still exactly one, count untouched)."""
+    write_and_check(
+        base, make_claim(ULID_L1, **{"class": "structural", "proof_query": _proof_query()})
+    )
+    warnings = write_and_check(base, make_claim(ULID_L2))[1]
+    replays = [d for d in warnings if d.code == "W-REPLAY"]
+    assert len(replays) == 1
+    assert "1 structural claim(s) not replayed" in replays[0].message
 
 
 # --- M5: the credential guard's field coverage -------------------------------

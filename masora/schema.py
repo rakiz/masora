@@ -355,21 +355,46 @@ def _check_version(data: dict, path: str) -> None:
             )
         )
     if version not in SUPPORTED_FORMAT_VERSIONS:
-        raise CheckFailure(
-            Diag(
-                "error",
-                E_VERSION,
-                f"unsupported format_version {version}"
-                f" (supported majors: {sorted(SUPPORTED_FORMAT_VERSIONS)})",
-                path,
-            )
+        message = (
+            f"unsupported format_version {version}"
+            f" (supported majors: {sorted(SUPPORTED_FORMAT_VERSIONS)})"
         )
+        # The update-install advice is only true when the file predates this
+        # binary's knowledge — a seen version above every supported major is
+        # written by a newer masora; anything else is just unsupported.
+        if version > max(SUPPORTED_FORMAT_VERSIONS):
+            message += (
+                " — a version newer than the supported majors means this looks"
+                " like an outdated masora binary: update the install (git pull,"
+                " then reinstall the tool — uv tool install or pipx reinstall)"
+            )
+        raise CheckFailure(Diag("error", E_VERSION, message, path))
 
 
 def _validate_claim(data: dict, event_id: str, lineage: str, path: str) -> EventRecord:
+    """Claim validation: the per-FIELD validations run in one pass — every
+    field's diagnostics are collected in field order and raised TOGETHER, so
+    a writer fixes every bad field with ONE resubmission instead of one
+    round-trip per field. Two scope notes: a field's own checks still stop
+    at that field's first failure (one diagnostic per field group), and
+    `validate_event`'s structural header checks (unknown/missing/forbidden
+    fields, kind/filename agreement) keep their fail-fast first-error raise.
+    Fail-closed unchanged: any collected failure refuses the event."""
+    failures: list[Diag] = []
+
+    def collect(check):
+        """Run one field's check; its diags join the report and the pass
+        moves on to the next field (a check may also just append directly)."""
+        try:
+            return check()
+        except CheckFailure as exc:
+            failures.extend(exc.diags)
+            return None
+
     claim_class = data["class"]
-    if claim_class not in CLAIM_CLASS_VALUES:
-        raise CheckFailure(
+    class_ok = claim_class in CLAIM_CLASS_VALUES
+    if not class_ok:
+        failures.append(
             Diag(
                 "error",
                 E_SCHEMA,
@@ -379,7 +404,7 @@ def _validate_claim(data: dict, event_id: str, lineage: str, path: str) -> Event
         )
     source = data["source"]
     if source not in SOURCE_VALUES:
-        raise CheckFailure(
+        failures.append(
             Diag(
                 "error",
                 E_SCHEMA,
@@ -388,8 +413,9 @@ def _validate_claim(data: dict, event_id: str, lineage: str, path: str) -> Event
             )
         )
     unanchored = data["unanchored"]
-    if not isinstance(unanchored, bool):
-        raise CheckFailure(
+    unanchored_ok = isinstance(unanchored, bool)
+    if not unanchored_ok:
+        failures.append(
             Diag(
                 "error",
                 E_SCHEMA,
@@ -397,12 +423,16 @@ def _validate_claim(data: dict, event_id: str, lineage: str, path: str) -> Event
                 path,
             )
         )
-    summary = _check_summary(data["summary"], path)
-    questions = _check_questions(data["questions"], path) if "questions" in data else ()
-    keywords = _check_keywords(data["keywords"], path) if "keywords" in data else ()
+    summary = collect(lambda: _check_summary(data["summary"], path))
+    questions = (
+        collect(lambda: _check_questions(data["questions"], path)) if "questions" in data else ()
+    )
+    keywords = (
+        collect(lambda: _check_keywords(data["keywords"], path)) if "keywords" in data else ()
+    )
     statement = data["statement"]
     if not isinstance(statement, str):
-        raise CheckFailure(
+        failures.append(
             Diag(
                 "error",
                 E_SCHEMA,
@@ -412,15 +442,24 @@ def _validate_claim(data: dict, event_id: str, lineage: str, path: str) -> Event
         )
 
     anchors = data.get("anchors")
-    if unanchored:
+    anchor_identities: tuple[str, ...] = ()
+    if unanchored_ok and unanchored:
         if anchors is not None and anchors != []:
-            raise CheckFailure(
+            failures.append(
                 Diag("error", E_ANCHOR, "unanchored: true requires anchors: [] (or omitted)", path)
             )
-        anchor_identities: tuple[str, ...] = ()
-    else:
+        if class_ok and claim_class == "structural":
+            failures.append(
+                Diag(
+                    "error",
+                    E_ANCHOR,
+                    "class: structural with unanchored: true is rejected (a structural claim must anchor)",
+                    path,
+                )
+            )
+    elif unanchored_ok:
         if not isinstance(anchors, list) or len(anchors) == 0:
-            raise CheckFailure(
+            failures.append(
                 Diag(
                     "error",
                     E_ANCHOR,
@@ -428,94 +467,40 @@ def _validate_claim(data: dict, event_id: str, lineage: str, path: str) -> Event
                     path,
                 )
             )
-        anchor_identities = _validate_anchors(anchors, path)
-    if claim_class == "structural" and unanchored:
-        raise CheckFailure(
-            Diag(
-                "error",
-                E_ANCHOR,
-                "class: structural with unanchored: true is rejected (a structural claim must anchor)",
-                path,
-            )
-        )
+        else:
+            collected = collect(lambda: _validate_anchors(anchors, path))
+            if collected is not None:
+                anchor_identities = collected
 
-    layer, layer2_fields = _validate_layer2(data, claim_class, data["format_version"], path)
+    layer_result = collect(
+        lambda: _validate_layer2(data, claim_class, data["format_version"], path)
+    )
+    layer, layer2_fields = layer_result if layer_result is not None else (None, {})
 
-    # `evidence` on a claim: allowed on the two carriers only — the layer-2
-    # fix-reference carrier (a backfilled entry's commit / PR / test lines,
-    # free strings in v1 — docs/FORMAT_AMENDMENT_LAYER2.md §6, OPTIONAL there)
-    # and `class: decision` (MANDATORY and non-empty there: the actuated
-    # external reference — a ticket id, PR, commit — where the decision was
-    # carried; a decision without one is an open proposal, refused with
-    # E-DECISION-UNACTED). Forbidden on every other claim.
-    claim_evidence_count = None
-    if "evidence" in data or claim_class == "decision":
-        claim_evidence = data.get("evidence")
-        if layer != 2 and claim_class != "decision":
-            raise CheckFailure(
-                Diag(
-                    "error",
-                    E_LAYER2_SCHEMA,
-                    "evidence on a claim requires layer: 2 (the layer-2 fix-reference carrier)"
-                    " or class: decision (the actuated decision reference)",
-                    path,
-                )
-            )
-        if claim_class == "decision" and (
-            not isinstance(claim_evidence, list) or len(claim_evidence) == 0
-        ):
-            raise CheckFailure(
-                Diag(
-                    "error",
-                    E_DECISION_UNACTED,
-                    "class: decision requires a non-empty evidence list — the EXTERNAL reference"
-                    " (ticket id, PR, commit) where the decision was actuated; an open proposal"
-                    " is not a decision and has no place in the base (it is verifiable by nobody:"
-                    " it cannot go stale nor be refuted)",
-                    path,
-                )
-            )
-        if claim_evidence is not None:
-            if not isinstance(claim_evidence, list) or any(
-                not isinstance(item, str) for item in claim_evidence
-            ):
-                raise CheckFailure(
-                    Diag("error", E_SCHEMA, "evidence must be a list of strings", path)
-                )
-            claim_evidence_count = len(claim_evidence)
+    # A failed layer-2 validation already reported the layer problem — the
+    # evidence rule (which reads `layer`) would only echo the SAME cause as a
+    # second E-LAYER2-SCHEMA, so it runs only on a settled layer verdict.
+    claim_evidence_count = (
+        collect(lambda: _validate_claim_evidence(data, layer, claim_class, path))
+        if layer_result is not None
+        else None
+    )
 
-    unanchored_reason = data.get("unanchored_reason")
-    if unanchored:
-        if not isinstance(unanchored_reason, str) or not unanchored_reason:
-            raise CheckFailure(
-                Diag(
-                    "error",
-                    E_SCHEMA,
-                    "unanchored_reason must be a non-empty string when unanchored: true",
-                    path,
-                )
-            )
-    elif unanchored_reason is not None:
-        raise CheckFailure(
-            Diag(
-                "error",
-                E_SCHEMA,
-                "unanchored_reason must be null or omitted when unanchored: false",
-                path,
-            )
-        )
+    if unanchored_ok:
+        collect(lambda: _validate_unanchored_reason(data, unanchored, path))
 
     proof_query = data.get("proof_query")
-    if claim_class == "structural":
+    if class_ok and claim_class == "structural":
         if proof_query is None:
-            raise CheckFailure(
+            failures.append(
                 Diag(
                     "error", E_PROOFQUERY, "class: structural requires a non-null proof_query", path
                 )
             )
-        _validate_proof_query(proof_query, path)
+        else:
+            collect(lambda: _validate_proof_query(proof_query, path))
     elif proof_query is not None:
-        raise CheckFailure(
+        failures.append(
             Diag(
                 "error",
                 E_PROOFQUERY,
@@ -525,41 +510,22 @@ def _validate_claim(data: dict, event_id: str, lineage: str, path: str) -> Event
             )
         )
 
-    contradicts = data.get("contradicts")
-    if contradicts is not None:
-        _ulid(contradicts, "contradicts", path)
-        if data.get("reason") is None:
-            raise CheckFailure(
-                Diag("error", E_SCHEMA, "reason is required when contradicts is set", path)
-            )
-    reason = data.get("reason")
-    if reason is not None and not isinstance(reason, str):
-        raise CheckFailure(
-            Diag("error", E_SCHEMA, f"reason must be a string, got {type(reason).__name__}", path)
-        )
-    if event_id != lineage and reason is None:
-        raise CheckFailure(
-            Diag("error", E_SCHEMA, "reason is required for v2+ claims (id != lineage)", path)
-        )
+    contradicts = collect(lambda: _validate_claim_reasons(data, event_id, lineage, path))
 
-    name = _check_name(data.get("name"), path)
-    effort = _check_effort(data.get("effort"), source, path)
-    cost_tokens = data.get("cost_tokens")
-    if cost_tokens is not None and (
-        isinstance(cost_tokens, bool) or not isinstance(cost_tokens, int) or cost_tokens < 0
-    ):
-        raise CheckFailure(
-            Diag(
-                "error",
-                E_SCHEMA,
-                f"cost_tokens must be an integer >= 0, got {cost_tokens!r}",
-                path,
-            )
-        )
+    name = collect(lambda: _check_name(data.get("name"), path))
+    effort = collect(lambda: _check_effort(data.get("effort"), source, path))
+    cost_tokens = collect(lambda: _check_cost_tokens(data.get("cost_tokens"), path))
 
-    commit, graph_commit = _validate_timestamp(
-        data["recorded_at"], "recorded_at", require_graph=not unanchored, path=path
+    timestamp = collect(
+        lambda: _validate_timestamp(
+            data["recorded_at"], "recorded_at", require_graph=not unanchored, path=path
+        )
     )
+
+    if failures:
+        raise CheckFailure(*failures)
+
+    commit, graph_commit = timestamp
 
     return EventRecord(
         path=path,
@@ -593,6 +559,110 @@ def _validate_claim(data: dict, event_id: str, lineage: str, path: str) -> Event
         reprocase=layer2_fields.get("reprocase"),
         statement=statement,
     )
+
+
+def _validate_claim_evidence(
+    data: dict, layer: int | None, claim_class: str, path: str
+) -> int | None:
+    """`evidence` on a claim: allowed on the two carriers only — the layer-2
+    fix-reference carrier (a backfilled entry's commit / PR / test lines,
+    free strings in v1 — docs/FORMAT_AMENDMENT_LAYER2.md §6, OPTIONAL there)
+    and `class: decision` (MANDATORY and non-empty there: the actuated
+    external reference — a ticket id, PR, commit — where the decision was
+    carried; a decision without one is an open proposal, refused with
+    E-DECISION-UNACTED). Forbidden on every other claim."""
+    if "evidence" not in data and claim_class != "decision":
+        return None
+    claim_evidence = data.get("evidence")
+    if layer != 2 and claim_class != "decision":
+        raise CheckFailure(
+            Diag(
+                "error",
+                E_LAYER2_SCHEMA,
+                "evidence on a claim requires layer: 2 (the layer-2 fix-reference carrier)"
+                " or class: decision (the actuated decision reference)",
+                path,
+            )
+        )
+    if claim_class == "decision" and (
+        not isinstance(claim_evidence, list) or len(claim_evidence) == 0
+    ):
+        raise CheckFailure(
+            Diag(
+                "error",
+                E_DECISION_UNACTED,
+                "class: decision requires a non-empty evidence list — the EXTERNAL reference"
+                " (ticket id, PR, commit) where the decision was actuated; an open proposal"
+                " is not a decision and has no place in the base (it is verifiable by nobody:"
+                " it cannot go stale nor be refuted)",
+                path,
+            )
+        )
+    if claim_evidence is not None:
+        if not isinstance(claim_evidence, list) or any(
+            not isinstance(item, str) for item in claim_evidence
+        ):
+            raise CheckFailure(Diag("error", E_SCHEMA, "evidence must be a list of strings", path))
+        return len(claim_evidence)
+    return None
+
+
+def _validate_unanchored_reason(data: dict, unanchored: bool, path: str) -> None:
+    unanchored_reason = data.get("unanchored_reason")
+    if unanchored:
+        if not isinstance(unanchored_reason, str) or not unanchored_reason:
+            raise CheckFailure(
+                Diag(
+                    "error",
+                    E_SCHEMA,
+                    "unanchored_reason must be a non-empty string when unanchored: true",
+                    path,
+                )
+            )
+    elif unanchored_reason is not None:
+        raise CheckFailure(
+            Diag(
+                "error",
+                E_SCHEMA,
+                "unanchored_reason must be null or omitted when unanchored: false",
+                path,
+            )
+        )
+
+
+def _validate_claim_reasons(data: dict, event_id: str, lineage: str, path: str) -> str | None:
+    contradicts = data.get("contradicts")
+    if contradicts is not None:
+        _ulid(contradicts, "contradicts", path)
+        if data.get("reason") is None:
+            raise CheckFailure(
+                Diag("error", E_SCHEMA, "reason is required when contradicts is set", path)
+            )
+    reason = data.get("reason")
+    if reason is not None and not isinstance(reason, str):
+        raise CheckFailure(
+            Diag("error", E_SCHEMA, f"reason must be a string, got {type(reason).__name__}", path)
+        )
+    if event_id != lineage and reason is None:
+        raise CheckFailure(
+            Diag("error", E_SCHEMA, "reason is required for v2+ claims (id != lineage)", path)
+        )
+    return contradicts
+
+
+def _check_cost_tokens(cost_tokens: object, path: str) -> int | None:
+    if cost_tokens is None:
+        return None
+    if isinstance(cost_tokens, bool) or not isinstance(cost_tokens, int) or cost_tokens < 0:
+        raise CheckFailure(
+            Diag(
+                "error",
+                E_SCHEMA,
+                f"cost_tokens must be an integer >= 0, got {cost_tokens!r}",
+                path,
+            )
+        )
+    return cost_tokens
 
 
 def _validate_layer2(
@@ -817,18 +887,7 @@ def _validate_targeted(
     cost_tokens = None
     if kind == "same-as":
         canonical = _ulid(data["canonical"], "canonical", path)
-        cost_tokens = data.get("cost_tokens")
-        if cost_tokens is not None and (
-            isinstance(cost_tokens, bool) or not isinstance(cost_tokens, int) or cost_tokens < 0
-        ):
-            raise CheckFailure(
-                Diag(
-                    "error",
-                    E_SCHEMA,
-                    f"cost_tokens must be an integer >= 0, got {cost_tokens!r}",
-                    path,
-                )
-            )
+        cost_tokens = _check_cost_tokens(data.get("cost_tokens"), path)
     return EventRecord(
         path=path,
         id=event_id,

@@ -285,6 +285,7 @@ def test_old_reader_rejects_v2_file_cleanly(monkeypatch):
     assert exc.value.diag.code == E_VERSION
     assert "unsupported format_version 2" in exc.value.diag.message
     assert "supported majors: [1]" in exc.value.diag.message
+    assert "outdated masora binary" in exc.value.diag.message
 
 
 # --- Checker: folding like layer 1 + unanchored warning --------------------

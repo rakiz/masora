@@ -46,6 +46,52 @@ def expect_error(data: dict, kind: str, code: str):
     assert exc.value.diag.code == code, exc.value.diag.message
 
 
+def expect_errors(data: dict, kind: str, codes: list[str]):
+    with pytest.raises(CheckFailure) as exc:
+        validate(data, kind)
+    assert [diag.code for diag in exc.value.diags] == codes
+    # single-diagnostic consumers (one error per file in `check` output)
+    # read `.diag` — the first collected diagnostic leads, in field order
+    assert exc.value.diag.code == codes[0]
+
+
+def test_claim_reports_all_field_failures_in_one_pass():
+    """Claim validation collects EVERY bad field in one deterministic
+    field-ordered pass — one resubmission fixes everything."""
+    data = make_claim(
+        "01J8Z3K0000000000000000000",
+        summary="x" * 121,
+        questions=["duplicate", "duplicate"],
+        proof_query={"tool": "cppgraph.calls"},
+    )
+    expect_errors(data, "claim", [E_SUMMARY, E_QUESTIONS, E_PROOFQUERY])
+
+
+def test_structural_missing_proof_query_reports_with_other_fields():
+    data = make_claim(
+        "01J8Z3K0000000000000000000",
+        summary="x" * 121,
+        **{"class": "structural", "proof_query": None},
+    )
+    expect_errors(data, "claim", [E_SUMMARY, E_PROOFQUERY])
+
+
+def test_failed_layer2_block_does_not_echo_through_the_evidence_rule():
+    """A bad layer-2 marking reports ONE E-LAYER2-SCHEMA cause: the evidence
+    rule reads the layer verdict, so it stays silent when the layer-2
+    validation itself already failed (no spurious second refusal)."""
+    data = make_claim(
+        "01J8Z3K0000000000000000000",
+        origin="redwood-bf-triage",  # block field without layer: 2
+        evidence=["fixed-by commit"],
+    )
+    with pytest.raises(CheckFailure) as exc:
+        validate(data, "claim")
+    layer2_diags = [diag for diag in exc.value.diags if diag.code == E_LAYER2_SCHEMA]
+    assert len(layer2_diags) == 1
+    assert "layer-2 field(s) present without layer: 2" in layer2_diags[0].message
+
+
 def test_valid_claim():
     validate(make_claim("01J8Z3K0000000000000000000"), "claim")
 

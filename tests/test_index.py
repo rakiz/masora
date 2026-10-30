@@ -817,6 +817,8 @@ def test_repo_head_drift_warns_on_search(base, home, tmp_path, capsys):
     assert code == 0
     assert "W-IDX-STALE" in out
     assert "base or code state moved" in out
+    # the CLI is human-facing: the manual rebuild stays the stated remedy
+    assert "rebuild with masora index" in out
 
 
 def test_graph_reindex_drift_warns_on_search(base, home, tmp_path, capsys):
@@ -849,6 +851,47 @@ def test_fresh_search_warning_free(base, home, tmp_path, capsys):
     assert code == 0
     assert "W-IDX-STALE" not in out
     assert "W-IDX-GRAPH" not in out
+
+
+def test_index_schema_mismatch_names_the_outdated_binary(base, repo, home, capsys):
+    """A newer index on disk than this binary builds refuses E-IDX-CORRUPT and
+    names the outdated masora binary — the install update, not the index
+    itself, is the fix when the stored version is the newer one."""
+    write_event(base, CLAIM_REL, make_claim(ULID_L1, summary="One line summary"))
+    assert build_index(base, repo).exit_code() == 0
+    db = index_db_path(base, repo)
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute("UPDATE meta SET value = '999' WHERE key = 'schema_version'")
+        conn.commit()
+    finally:
+        conn.close()
+    code = main(["search", str(base), "summary", "--repo", str(repo)])
+    out = capsys.readouterr().out
+    assert code == 1
+    assert "E-IDX-CORRUPT" in out
+    assert "outdated masora binary" in out
+
+
+def test_index_older_schema_mismatch_omits_the_outdated_binary_hint(base, repo, home, capsys):
+    """The update-install advice fires only when the STORED schema version is
+    newer than what this masora builds — an older/foreign index is just
+    unusable (disposable, rebuilt), never an outdated-binary complaint."""
+    write_event(base, CLAIM_REL, make_claim(ULID_L1, summary="One line summary"))
+    assert build_index(base, repo).exit_code() == 0
+    db = index_db_path(base, repo)
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute("UPDATE meta SET value = '1' WHERE key = 'schema_version'")
+        conn.commit()
+    finally:
+        conn.close()
+    code = main(["search", str(base), "summary", "--repo", str(repo)])
+    out = capsys.readouterr().out
+    assert code == 1
+    assert "E-IDX-CORRUPT" in out
+    assert "outdated masora binary" not in out
+    assert "rebuild it with masora index" in out
 
 
 def test_index_stale_without_repo_checks_base_only(git_base, repo, home):

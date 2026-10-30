@@ -903,7 +903,21 @@ def _open_index(db: Path) -> sqlite3.Connection:
         raise IndexingError(_corrupt_diag(db, str(exc))) from exc
     if row is None or row[0] != SCHEMA_VERSION:
         conn.close()
-        raise IndexingError(_corrupt_diag(db, "schema version mismatch"))
+        stored = row[0] if row is not None else None
+        stored_txt = f"stored {stored!r}" if stored is not None else "no schema_version meta row"
+        why = f"schema version mismatch ({stored_txt}, this masora builds {SCHEMA_VERSION!r})"
+        try:
+            stored_newer = stored is not None and int(str(stored)) > int(SCHEMA_VERSION)
+        except ValueError:
+            stored_newer = False
+        if stored_newer:
+            why += (
+                " — a newer stored version means the index was built by a newer"
+                " masora: this looks like an outdated masora binary, update the"
+                " install (git pull, then reinstall the tool — uv tool install"
+                " or pipx reinstall)"
+            )
+        raise IndexingError(_corrupt_diag(db, why))
     return conn
 
 
@@ -1071,7 +1085,7 @@ def _corrupt_diag(db: Path, why: str) -> Diag:
     return Diag(
         "error",
         E_IDX_CORRUPT,
-        f"index {db} is unusable ({why}) — rebuild it with masora index",
+        f"index {db} is unusable: {why} — rebuild it with masora index",
     )
 
 

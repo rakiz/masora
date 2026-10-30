@@ -421,6 +421,42 @@ def test_leading_dash_fragment_is_refused_without_a_spawn(stub_bin, tmp_path):
     assert not any(s.startswith("find") for s in spawns)
 
 
+def test_prefix_suggestion_names_the_unique_strict_prefix_extension(stub_bin, tmp_path):
+    """The did-you-mean rule is PREFIX, never substring: a truncated identity
+    suggests the one existing id it strictly extends — a substring match that
+    is not a prefix extension does not qualify."""
+    repo, head = make_repo(tmp_path)
+    distractor = "scip-clang cxx . . other/xEngine#start()."  # contains, not extends
+    install_stub_graph(
+        stub_bin,
+        repo,
+        head,
+        {**SYMBOLS, distractor: ("mongo/engine.cpp", 9, 9)},
+        CALLS,
+    )
+    registry = cppgraph_registry(repo)
+    truncated = "scip-clang cxx . . mongo/Engine#start("
+    # find matches BOTH as substrings; only SYM_A extends the ref
+    assert registry.prefix_suggestion(truncated) == SYM_A
+
+
+def test_prefix_suggestion_two_extensions_fail_closed(stub_bin, tmp_path):
+    """Two strict-prefix extensions name nothing — the suggestion fires only
+    on EXACTLY ONE candidate, never a guess between several."""
+    sym_p1 = "scip-clang cxx . . p/Foo#bar(1)."
+    sym_p2 = "scip-clang cxx . . p/Foo#bar(2)."
+    repo, head = make_repo(tmp_path)
+    install_stub_graph(
+        stub_bin,
+        repo,
+        head,
+        {sym_p1: ("mongo/engine.cpp", 1, 1), sym_p2: ("mongo/engine.cpp", 2, 2)},
+        [],
+    )
+    registry = cppgraph_registry(repo)
+    assert registry.prefix_suggestion("scip-clang cxx . . p/Foo#bar(") is None
+
+
 def test_replay_unavailable_without_registry(stub_bin, tmp_path):
     repo, _head = make_repo(tmp_path)
     registry = cppgraph_registry(repo, no_cppgraph=True)

@@ -1012,7 +1012,11 @@ def _run_search(
         return 2 if exc.diag.code in (E_IDX_QUERY, E_KEYED_LAYER) else 1
     stale_reason = index_stale_reason(db, base_dir, repo)
     if stale_reason is not None:
-        stale = Diag("warning", W_IDX_STALE, f"{stale_reason} — rerun masora index")
+        stale = Diag(
+            "warning",
+            W_IDX_STALE,
+            f"{stale_reason} — rebuild with masora index <base-dir> --repo <path>",
+        )
         print(f"  {stale.render()}")
     if hidden_dupes:
         print(search_dedup_line(hidden_dupes))

@@ -240,6 +240,7 @@ def test_handshake_tools_list_shape(server):
     listing = server.request("tools/list")
     assert [tool["name"] for tool in listing["result"]["tools"]] == [
         "note",
+        "resolve_anchors",
         "verify",
         "doubt",
         "undoubt",
@@ -253,6 +254,7 @@ def test_handshake_tools_list_shape(server):
     ]
     schemas = {tool["name"]: tool["inputSchema"] for tool in listing["result"]["tools"]}
     assert schemas["note"]["required"] == ["statement", "summary", "repo_root"]
+    assert schemas["resolve_anchors"]["required"] == ["anchors", "repo_root"]
     assert schemas["verify"]["required"] == ["id", "evidence", "repo_root"]
     assert schemas["doubt"]["required"] == ["id", "reason", "repo_root"]
     assert schemas["undoubt"]["required"] == ["id", "reason", "repo_root"]
@@ -285,6 +287,22 @@ def test_note_schema_states_the_summary_statement_split(server):
         " pass exact identities or name fragments — ambiguous/not_found returns candidates"
     ) in description
     assert "content is written in English" in description
+
+
+def test_note_proof_query_description_ops_match_the_schema():
+    """The proof_query description's op set is derived-drift-pinned against
+    `schema.EXPECT_OPS`: the description must carry exactly the schema's ops
+    (sorted alternation) with the per-op value types — a new or removed op
+    breaks the pin until the description moves with it."""
+    from masora.mcp import TOOLS
+    from masora.schema import EXPECT_OPS
+
+    note = next(tool for tool in TOOLS if tool["name"] == "note")
+    description = note["inputSchema"]["properties"]["proof_query"]["description"]
+    alternation = "|".join(f'"{op}"' for op in sorted(EXPECT_OPS))
+    assert alternation in description
+    assert 'value: ["<scip symbol>"…] for set-equality and superset' in description
+    assert "a non-negative int for count" in description
 
 
 def test_initialize_negotiates_other_version(server):
@@ -635,6 +653,12 @@ def test_note_behind_head_graph_refuses_and_writes_nothing(server, code_repo, ba
     text, is_error = server.tool("note", note_args(repo, base))
     assert is_error is True
     assert "E-MCP-GRAPH" in text and "re-index" in text
+    # the remedy names the OWNER (the session owner — the SessionStart hook
+    # rebuilds masora's indexes, never the cppgraph store) and the
+    # session-reload step; the agent must not rerun the re-index itself
+    assert "the session owner owns the cppgraph re-index" in text
+    assert "SessionStart" not in text
+    assert "/mcp reload" in text
     assert not list(base.rglob("*.md"))
 
 
@@ -652,6 +676,9 @@ def test_note_without_graph_refuses_anchors_but_writes_unanchored(server, tmp_pa
     text, is_error = server.tool("note", note_args(repo, base))
     assert is_error is True
     assert "E-MCP-GRAPH" in text and "re-index" in text
+    assert "the session owner owns the cppgraph re-index" in text
+    assert "SessionStart" not in text
+    assert "/mcp reload" in text
     anchored_path = list(base.rglob("*.md"))
     assert anchored_path == []
     text, is_error = server.tool(
@@ -715,6 +742,105 @@ def test_note_unknown_anchor_refused(server, code_repo, base):
     assert "E-MCP-ANCHOR" in text and "not found" in text
 
     assert not list(base.rglob("*.md"))
+
+
+def test_note_reports_all_field_failures_in_one_pass(server, code_repo, base):
+    """Every bad field reports in ONE response — a bad anchor ref, a summary
+    over 120 chars and a proof_query on a semantic claim all surface at once,
+    so one resubmission fixes everything (nothing is written)."""
+    repo, _head = code_repo
+    server.ready()
+    text, is_error = server.tool(
+        "note",
+        note_args(
+            repo,
+            base,
+            anchors=["no-such-symbol"],
+            summary="x" * 121,
+            proof_query={"tool": "cppgraph.calls"},
+        ),
+    )
+    assert is_error is True
+    assert "E-MCP-ANCHOR" in text and "not found" in text
+    assert "E-SUMMARY" in text
+    assert "E-PROOFQUERY" in text
+    assert not list(base.rglob("*.md"))
+
+
+def test_resolve_anchors_resolves_dry_and_reports_each_ref(server, code_repo, base):
+    """The dry resolution tool reports one line per ref — resolved identity
+    or refusal — through the SAME resolution step the note write path uses,
+    and writes nothing (a refused note's anchors settle without resubmitting
+    the note payload)."""
+    repo, _head = code_repo
+    server.ready()
+    text, is_error = server.tool("resolve_anchors", {"anchors": ["tick"], "repo_root": str(repo)})
+    assert is_error is False
+    assert text == f"resolved tick -> {SYM_C}"
+
+    text, is_error = server.tool(
+        "resolve_anchors", {"anchors": ["tick", "Engine"], "repo_root": str(repo)}
+    )
+    assert is_error is True
+    assert f"resolved tick -> {SYM_C}" in text
+    assert "E-MCP-ANCHOR" in text and "ambiguous" in text
+    assert SYM_A in text and SYM_B in text  # the candidates are listed
+    assert len(list(base.rglob("*.md"))) == 0
+
+    text, is_error = server.tool(
+        "resolve_anchors", {"anchors": ["no-such-symbol"], "repo_root": str(repo)}
+    )
+    assert is_error is True
+    assert "E-MCP-ANCHOR" in text and "not found" in text
+
+
+def test_note_mid_loop_provider_failure_keeps_the_collected_refusals():
+    """A provider break mid-loop fails closed WITHOUT masking the refusals
+    already collected: the provider error is raised WITH them (never a bare
+    crash, never a dropped diagnostic)."""
+    from masora.cppgraph import ProviderUnavailable, Resolution
+    from masora.mcp import _resolve_anchors
+
+    class _MidLoopBreak:
+        @staticmethod
+        def resolve(ref: str):
+            if ref == "bad":
+                return Resolution("not_found")
+            if ref == "broken":
+                raise ProviderUnavailable("the spawn broke mid-write")
+            return Resolution("resolved", ref)
+
+    with pytest.raises(WriteError) as exc:
+        _resolve_anchors(_MidLoopBreak(), ["bad", "broken"])
+    messages = [diag.message for diag in exc.value.diags]
+    assert len(messages) == 2
+    assert "not found" in messages[0]  # the collected refusal rides along
+    assert "the spawn broke mid-write" in messages[1]
+
+
+def test_resolve_anchors_did_you_mean_on_truncated_identity(server, code_repo, base):
+    """A hash truncated while copying an identity from `find` is a verbatim
+    exact-shaped id that serves no fingerprint: when it is a strict prefix of
+    EXACTLY ONE existing id, the refusal names it (prefix match, never a
+    fuzzy guess)."""
+    repo, _head = code_repo
+    truncated = SYM_A[: -len(").")]
+    assert truncated.startswith("scip") and truncated != SYM_A
+    server.ready()
+    text, is_error = server.tool(
+        "resolve_anchors", {"anchors": [truncated], "repo_root": str(repo)}
+    )
+    assert is_error is True
+    assert "E-MCP-ANCHOR" in text and "did you mean" in text
+    assert SYM_A in text
+    assert len(list(base.rglob("*.md"))) == 0
+
+    # fail-closed: an unknown id prefix-matches nothing — no suggestion, ever
+    text, is_error = server.tool(
+        "resolve_anchors", {"anchors": ["scip-clang cxx . . nope#f()."], "repo_root": str(repo)}
+    )
+    assert is_error is True
+    assert "E-MCP-ANCHOR" in text and "did you mean" not in text
 
 
 def test_note_requires_anchors_or_explicit_unanchored(server, code_repo, base):
@@ -1249,6 +1375,7 @@ def test_search_surfaces_staleness_without_rebuilding(server, code_repo, base):
     )
     assert is_error is False
     assert "W-IDX-STALE" in text.splitlines()[0]
+    assert "the SessionStart hook owns index rebuilds" in text.splitlines()[0]
     assert db.stat().st_mtime_ns == before
 
 

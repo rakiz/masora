@@ -622,7 +622,9 @@ def write_and_check(
         validate_event(data, data["kind"], rel)
         _scan_secrets(data, rel)
     except CheckFailure as exc:
-        raise WriteError(exc.diag) from exc
+        # every field failure the validator collected rides together — the
+        # caller fixes all of them with one resubmission
+        raise WriteError(*exc.diags) from exc
     path = base_dir / rel
     path.parent.mkdir(parents=True, exist_ok=True)
     # Atomic write (temp file + os.replace in the same directory): a
@@ -644,16 +646,19 @@ def write_and_check(
 def _post_warnings(data: dict, pre: CheckResult, extra: list[Diag]) -> list[Diag]:
     """The warnings a full post-write check would report: the pre-check's
     (unchanged by one appended event) plus the new record's own reference
-    warnings (W_DANGLING/W_SKEW) and the W_REPLAY arithmetic when the new
-    event is a structural claim."""
+    warnings (W_DANGLING/W_SKEW). When the new event is a structural claim
+    the pre-check's pass-level W_REPLAY is REPLACED — one warning per check
+    run, carrying the total count (the pre's copy plus this one would stack
+    two W-REPLAY lines into the response for the same run)."""
     warnings = list(pre.warnings) + extra
     if data.get("kind") == "claim" and data.get("class") == "structural":
-        count = pre.structural_count + 1
+        warnings = [d for d in warnings if d.code != W_REPLAY]
+        total = pre.structural_count + 1
         warnings.append(
             Diag(
                 "warning",
                 W_REPLAY,
-                f"proof replay not wired in standalone check: {count} structural claim(s)"
+                f"proof replay not wired in standalone check: {total} structural claim(s)"
                 " not replayed, outcome unknown",
             )
         )

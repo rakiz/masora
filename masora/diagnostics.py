@@ -121,6 +121,15 @@ class Diag:
 
 
 class CheckFailure(Exception):
-    def __init__(self, diag: Diag):
-        super().__init__(diag.message)
-        self.diag = diag
+    """A file's validation failure: one diagnostic, or several when the
+    validator reports every bad field in one pass. `.diag` is always the
+    FIRST diagnostic — single-diagnostic consumers (one error per file in
+    `check` output) stay stable without knowing about the aggregation."""
+
+    def __init__(self, *diags: Diag):
+        super().__init__(diags[0].message if diags else "check failure")
+        self.diags = list(diags)
+
+    @property
+    def diag(self) -> Diag:
+        return self.diags[0]

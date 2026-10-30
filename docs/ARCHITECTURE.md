@@ -52,7 +52,12 @@ FTS (`index`, searched by `search`).
   (`E-PROVENANCE`).
 - Every violation raises `CheckFailure` carrying a `Diag` (severity, code,
   message, path) from `diagnostics.py`; parsing never returns a partial
-  record. `Diag.render()` is the single output format.
+  record. `Diag.render()` is the single output format. On a claim the
+  per-field validations run in ONE pass: every field's diagnostics are
+  collected in field order and raised together (a writer fixes all bad
+  fields with one resubmission); a `CheckFailure` may carry several diags,
+  `.diag` being the first — single-diagnostic consumers (one error per file
+  in `check` output) are unchanged.
 
 ## The fold (`masora/fold.py`, §6)
 
@@ -789,7 +794,8 @@ context per call — the server does no repo discovery):
 
 | Tool | Params | Behaviour |
 |---|---|---|
-| `note` | `statement`, `summary`, `repo_root`; optional `base`, `anchors[]`, `unanchored`, `unanchored_reason`, `class`, `proof_query`, `source` (`human`\|`llm` — `graph` is not writable via MCP), `name`, `effort` (llm only), `cost_tokens` | Writes the lineage's v1 claim. Anchor refs resolve via the graph provider (exact SCIP match, else case-insensitive substring; `ambiguous`/`not_found` → `E-MCP-ANCHOR`, nothing written — FORMAT.md §6). Fingerprints + snapshots are recorded at write time (`cppgraph.py`); a graph behind HEAD or absent → `E-MCP-GRAPH` (§5.2). Without anchors only an explicit `unanchored: true` + reason writes. `source: human` self-signs `name` from the base repo's `git config user.name` (absent when unset); llm takes `name`/`effort` from the tool params; effort on a non-llm source → `E-PROVENANCE`. |
+| `note` | `statement`, `summary`, `repo_root`; optional `base`, `anchors[]`, `unanchored`, `unanchored_reason`, `class`, `proof_query`, `source` (`human`\|`llm` — `graph` is not writable via MCP), `name`, `effort` (llm only), `cost_tokens` | Writes the lineage's v1 claim. Anchor refs resolve via the graph provider (exact SCIP match, else case-insensitive substring; `ambiguous`/`not_found` → `E-MCP-ANCHOR`, nothing written — FORMAT.md §6); the proof_query schema is published in the tool's `proof_query` property description (full contract FORMAT.md §4). Field validation reports ALL failures in ONE response — anchor refusals (every bad ref, in ref order) plus the dry schema pass's field diagnostics (field order) — so one resubmission fixes everything. Fingerprints + snapshots are recorded at write time (`cppgraph.py`); a graph behind HEAD or absent → `E-MCP-GRAPH` (§5.2). Without anchors only an explicit `unanchored: true` + reason writes. `source: human` self-signs `name` from the base repo's `git config user.name` (absent when unset); llm takes `name`/`effort` from the tool params; effort on a non-llm source → `E-PROVENANCE`. |
+| `resolve_anchors` | `anchors[]`, `repo_root` | Dry anchor resolution — the exact resolution step `note` performs at write time (`_resolve_one_anchor`, no parallel logic), one result line per ref in input order: the resolved SCIP identity, or the refusal diagnostics (ambiguous candidates, a deterministic did-you-mean when the submitted id is a strict prefix of exactly one existing id, the not-found reason). Fail-closed: resolution stops at the first provider failure (the remaining refs report nothing — the registry is unusable). Nothing is written, nothing is fingerprinted into a note; `isError` reports whether any ref failed alongside the refs that resolved. |
 | `verify` | `id`, `evidence[]`, `repo_root`; optional `base`, `source`, `name`, `effort` | Targets the claim version (a lineage id rides the fold to its displayed version; unknown → `E-MCP-UNKNOWN-ID`). Re-fingerprints the claim's immutable anchor set at verify time — drift → `E-MCP-DRIFT` ("write a new claim version", §6.3); records fresh per-anchor snapshots and `verified_at {commit, graph_commit}`. |
 | `doubt` | `id`, `reason`, `repo_root`; optional `base`, `source`, `evidence[]`, `name`, `effort` | Targets a `.verify` ULID, or a lineage → the active verify of its displayed version; none → `E-MCP-UNKNOWN-ID`. |
 | `undoubt` | same params as `doubt` | Targets the doubt event's ULID only (no lineage form). |

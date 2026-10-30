@@ -29,6 +29,7 @@ from .diagnostics import (
     E_MCP_HUMAN,
     E_MCP_REPLAY,
     E_MCP_UNKNOWN_ID,
+    E_PROOFQUERY,
     W_IDX_STALE,
     W_MCP_PROTO,
     CheckFailure,
@@ -58,6 +59,7 @@ from .write import (
     capture_lines,
     checked,
     envelopes,
+    event_relpath,
     human_name,
     records,
     resolve_base,
@@ -71,6 +73,17 @@ SERVER_VERSION = "0.1.0"
 # The E-MCP-REPLAY refusal's got-list names at most this many symbols (always
 # with the total count) — a large result set must not bloat the tool output.
 REPLAY_DIFF_CAP = 8
+
+# The dry schema pass of the note path neutralizes the anchors block with this
+# shape-valid anchor when the anchor refs already failed above (their refusals
+# ARE the anchors-block verdict) — it exists so the remaining fields still
+# report in the same response; it is never written anywhere.
+_DRY_ANCHOR_PLACEHOLDER = {
+    "provider": "code",
+    "identity": "dry-run-placeholder",
+    "fingerprint": "00",
+    "snapshot": {"edges": "00", "neighbours": {}},
+}
 
 
 def _req_str(args: dict, name: str) -> str:
@@ -188,6 +201,18 @@ def _require_head(repo_root: Path, kind: str) -> str:
     return head
 
 
+# The E-MCP-GRAPH remedy, shared by every refusal the graph raises: a
+# cppgraph re-index is the session owner's job, run through cppgraph's own
+# tooling (the SessionStart hook only rebuilds masora's own indexes — the
+# agent must never rerun it either way), and the running cppgraph MCP
+# server must be reloaded or the session keeps retrying the stale store.
+_GRAPH_REINDEX_REMEDY = (
+    " — the session owner owns the cppgraph re-index (run through cppgraph's"
+    " own tooling, never as the agent); reload the cppgraph MCP server"
+    " (/mcp reload) so this session stops retrying the stale store"
+)
+
+
 def _open_registry(repo_root: Path) -> cppgraph.CppgraphRegistry:
     """A graph registry serving fingerprints, or `E-MCP-GRAPH` (re-index, §5.2)."""
     registry = cppgraph.cppgraph_registry(repo_root)
@@ -197,67 +222,101 @@ def _open_registry(repo_root: Path) -> cppgraph.CppgraphRegistry:
             " (MASORA_DESIGN.md §5.2)"
         )
         registry.close()
-        raise WriteError(Diag("error", E_MCP_GRAPH, reason))
+        raise WriteError(Diag("error", E_MCP_GRAPH, f"{reason}{_GRAPH_REINDEX_REMEDY}"))
     return registry
 
 
-def _resolve_anchors(registry: cppgraph.CppgraphRegistry, refs: list[str]) -> list[dict]:
-    """Resolve anchor refs to code anchors with write-time fingerprints + snapshots (§10.2)."""
-    anchors = []
+def _resolve_one_anchor(registry: cppgraph.CppgraphRegistry, ref: str) -> dict:
+    """Resolve ONE anchor ref to a code anchor with its write-time
+    fingerprint + snapshot (§10.2) — THE shared resolution step: the note
+    write path and the dry `resolve_anchors` tool both resolve through this
+    function, so a dry result is exactly what a note would record or refuse.
+    Per-ref refusals (not found, ambiguous, no fingerprint — with the
+    deterministic did-you-mean on a strict-prefix near miss) raise
+    `WriteError`; a broken provider raises `ProviderUnavailable` (fail-closed,
+    not a per-ref miss — the caller wraps it, the registry is unusable)."""
+    resolution = registry.resolve(ref)
+    if resolution is None or resolution.status == "not_found":
+        detail = f" — {resolution.detail}" if resolution is not None and resolution.detail else ""
+        raise WriteError(
+            Diag(
+                "error",
+                E_MCP_ANCHOR,
+                f"anchor {ref!r} not found in the graph{detail} — nothing is written"
+                " (FORMAT.md §6)",
+            )
+        )
+    if resolution.status == "ambiguous":
+        shown = ", ".join(resolution.candidates)
+        total = resolution.candidates_total
+        if total > len(resolution.candidates):
+            shown += f" — first {len(resolution.candidates)} of {total} candidates"
+        raise WriteError(
+            Diag(
+                "error",
+                E_MCP_ANCHOR,
+                f"anchor {ref!r} is ambiguous — candidates: {shown}; re-invoke with one exact"
+                " identity, nothing is written (FORMAT.md §6)",
+            )
+        )
+    identity = resolution.identity
+    fingerprint = registry.fingerprints("code", identity)
+    snapshot = registry.edges("code", identity)
+    if fingerprint is None or snapshot is None:
+        # a verbatim identity that serves no fingerprint is a definitive
+        # miss — typically a hash truncated while copying from `find`; the
+        # deterministic prefix rule may name the one intended id
+        suggestion = registry.prefix_suggestion(identity)
+        if suggestion is not None:
+            raise WriteError(
+                Diag(
+                    "error",
+                    E_MCP_ANCHOR,
+                    f"anchor {ref!r} not found in the graph — did you mean {suggestion!r}? (the"
+                    " submitted id is a strict prefix of exactly one existing id) — re-invoke"
+                    " with the full identity, nothing is written (FORMAT.md §6)",
+                )
+            )
+        raise WriteError(
+            Diag(
+                "error",
+                E_MCP_ANCHOR,
+                f"anchor {ref!r} resolved to {identity} but the graph serves no fingerprint for"
+                " it — nothing is written (FORMAT.md §6)",
+            )
+        )
+    return {
+        "provider": "code",
+        "identity": identity,
+        "fingerprint": fingerprint,
+        "snapshot": snapshot,
+    }
+
+
+def _resolve_anchors(
+    registry: cppgraph.CppgraphRegistry, refs: list[str]
+) -> tuple[list[dict], list[Diag]]:
+    """Resolve EVERY anchor ref in one pass: per-ref refusals are collected
+    (in ref order) and returned alongside the successfully resolved anchors,
+    so the caller reports all bad refs at once and nothing is written while
+    any ref failed. A broken provider stops the pass fail-closed — and the
+    provider error is RAISED WITH the refusals already collected, never
+    masking them."""
+    anchors: list[dict] = []
+    failures: list[Diag] = []
     for ref in refs:
         try:
-            resolution = registry.resolve(ref)
+            anchors.append(_resolve_one_anchor(registry, ref))
+        except WriteError as exc:
+            failures.extend(exc.diags)
         except cppgraph.ProviderUnavailable as exc:
             # fail-closed (no store, a mid-write spawn break): the provider's
             # stated reason IS the anchor error — never a bare "not found"
             raise WriteError(
-                Diag("error", E_MCP_ANCHOR, f"{exc} — nothing is written (FORMAT.md §6)")
+                *failures,
+                Diag("error", E_MCP_ANCHOR, f"{exc} — nothing is written (FORMAT.md §6)"),
             ) from None
-        if resolution is None or resolution.status == "not_found":
-            detail = (
-                f" — {resolution.detail}" if resolution is not None and resolution.detail else ""
-            )
-            raise WriteError(
-                Diag(
-                    "error",
-                    E_MCP_ANCHOR,
-                    f"anchor {ref!r} not found in the graph{detail} — nothing is written"
-                    " (FORMAT.md §6)",
-                )
-            )
-        if resolution.status == "ambiguous":
-            shown = ", ".join(resolution.candidates)
-            total = resolution.candidates_total
-            if total > len(resolution.candidates):
-                shown += f" — first {len(resolution.candidates)} of {total} candidates"
-            raise WriteError(
-                Diag(
-                    "error",
-                    E_MCP_ANCHOR,
-                    f"anchor {ref!r} is ambiguous — candidates: {shown}; re-invoke with one exact"
-                    " identity, nothing is written (FORMAT.md §6)",
-                )
-            )
-        identity = resolution.identity
-        fingerprint = registry.fingerprints("code", identity)
-        snapshot = registry.edges("code", identity)
-        if fingerprint is None or snapshot is None:
-            raise WriteError(
-                Diag(
-                    "error",
-                    E_MCP_ANCHOR,
-                    f"anchor {ref!r} resolved to {identity} but the graph serves no fingerprint for it",
-                )
-            )
-        anchors.append(
-            {
-                "provider": "code",
-                "identity": identity,
-                "fingerprint": fingerprint,
-                "snapshot": snapshot,
-            }
-        )
-    return anchors
+    return anchors, failures
 
 
 def _resolve_target(
@@ -368,6 +427,7 @@ def _tool_note(args: dict) -> str:
     layer2_args = {k: v for k, v in layer2_args.items() if v is not None}
 
     graph_commit = None
+    anchor_failures: list[Diag] = []
     if anchor_refs and unanchored:
         raise WriteError(
             Diag("error", E_MCP_ARGS, "anchors and unanchored: true are mutually exclusive")
@@ -375,7 +435,7 @@ def _tool_note(args: dict) -> str:
     if anchor_refs:
         registry = _open_registry(repo_root)
         try:
-            anchors = _resolve_anchors(registry, anchor_refs)
+            anchors, anchor_failures = _resolve_anchors(registry, anchor_refs)
             graph_commit = registry.graph_commit
         finally:
             registry.close()
@@ -397,18 +457,21 @@ def _tool_note(args: dict) -> str:
                 "note needs anchors, or unanchored: true with unanchored_reason (FORMAT.md §5.1)",
             )
         )
-    if claim_class == "structural":
-        if not isinstance(proof_query, dict) or not proof_query:
-            raise WriteError(
-                Diag(
-                    "error",
-                    E_MCP_ARGS,
-                    "class: structural requires a proof_query object (FORMAT.md §4)",
-                )
+    # proof_query presence/absence is NOT re-checked here: the dry schema pass
+    # below reports it (E-PROOFQUERY) TOGETHER with every other bad field — a
+    # pre-emptive arg refusal here would re-serialise the one-round-trip cost
+    # this surface exists to avoid. The one case the schema pass cannot see:
+    # a proof_query passed with a non-structural class is dropped by the event
+    # builder above, so it is refused here, in the schema's own wording.
+    failures = list(anchor_failures)
+    if claim_class != "structural" and proof_query is not None:
+        failures.append(
+            Diag(
+                "error",
+                E_PROOFQUERY,
+                "proof_query must be null or omitted unless class: structural"
+                f" (got class: {claim_class!r})",
             )
-    elif proof_query is not None:
-        raise WriteError(
-            Diag("error", E_MCP_ARGS, "proof_query requires class: structural (FORMAT.md §5.1)")
         )
 
     uid = new_ulid()
@@ -459,12 +522,62 @@ def _tool_note(args: dict) -> str:
 
     # M3: ONE shared full-base pass — the pre-check the write reuses; the
     # post-check validates the touched lineage + the global invariants.
+    # Before it, ONE dry schema pass collects every bad field and reports it
+    # TOGETHER with the anchor refusals (one resubmission fixes everything;
+    # fail-closed unchanged — any failure writes nothing). When anchor refs
+    # failed, the anchors block is neutralized with a placeholder anchor so
+    # the remaining fields still report: the anchor refusals above are the
+    # anchors-block verdict, the placeholder is never written.
+    dry_data = dict(data)
+    if anchor_failures:
+        dry_data["anchors"] = [dict(_DRY_ANCHOR_PLACEHOLDER)]
+    rel = event_relpath(dry_data, base_dir)
+    try:
+        schema.validate_event(dry_data, "claim", rel)
+    except CheckFailure as exc:
+        raise WriteError(*failures, *exc.diags) from None
+    if failures:
+        raise WriteError(*failures)
+
     shared = checked(base_dir)
 
     rel, warnings = write_and_check(base_dir, data, shared=shared)
     lines = [f"wrote {rel}", f"id {uid}", f"lineage {uid}", f"anchors {len(anchors)}"]
     lines.extend(f"warning {diag.render()}" for diag in warnings)
     return "\n".join(lines)
+
+
+def _tool_resolve_anchors(args: dict) -> tuple[str, bool]:
+    """Dry anchor resolution: nothing written, nothing fingerprinted into a
+    note. Every ref resolves through THE note write path's step
+    (`_resolve_one_anchor` — no parallel logic), reporting each ref's outcome
+    in input order: the resolved SCIP identity, or the refusal diagnostics
+    (ambiguous candidates, the deterministic did-you-mean on a strict-prefix
+    near miss, the not-found reason). One call settles a refused note's
+    anchors without resubmitting the whole note payload; `isError` reports
+    whether any ref failed, alongside the refs that resolved. Fail-closed:
+    a provider failure stops the loop — the remaining refs report nothing
+    (the registry is unusable), the failure is the last line."""
+    refs = _req_strlist(args, "anchors")
+    repo_root = Path(_req_str(args, "repo_root"))
+    registry = _open_registry(repo_root)
+    lines: list[str] = []
+    failed = False
+    try:
+        for ref in refs:
+            try:
+                anchor = _resolve_one_anchor(registry, ref)
+            except WriteError as exc:
+                failed = True
+                lines.extend(diag.render() for diag in exc.diags)
+                continue
+            lines.append(f"resolved {ref} -> {anchor['identity']}")
+    except cppgraph.ProviderUnavailable as exc:
+        failed = True
+        lines.append(Diag("error", E_MCP_ANCHOR, f"{exc} — nothing is resolved").render())
+    finally:
+        registry.close()
+    return "\n".join(lines), failed
 
 
 def _apply_provenance(
@@ -643,7 +756,11 @@ def _fresh_anchor_evidence(
             # E-MCP-DRIFT would misread unavailability as drift; the honest
             # surface is the provider error (E-MCP-GRAPH, nothing written).
             raise WriteError(
-                Diag("error", E_MCP_GRAPH, f"{exc} — verify/recheck refuse to guess")
+                Diag(
+                    "error",
+                    E_MCP_GRAPH,
+                    f"{exc} — verify/recheck refuse to guess{_GRAPH_REINDEX_REMEDY}",
+                )
             ) from None
         if current is None or snapshot is None:
             raise WriteError(
@@ -822,7 +939,14 @@ def _tool_search(args: dict) -> str:
     lines = []
     stale_reason = index_stale_reason(db, base_dir, repo)
     if stale_reason is not None:
-        lines.append(Diag("warning", W_IDX_STALE, f"{stale_reason} — rerun masora index").render())
+        lines.append(
+            Diag(
+                "warning",
+                W_IDX_STALE,
+                f"{stale_reason} — the SessionStart hook owns index rebuilds;"
+                " restart the session to rebuild",
+            ).render()
+        )
     if hidden_dupes:
         lines.append(search_dedup_line(hidden_dupes))
     if not hits:
@@ -1275,7 +1399,13 @@ TOOLS = [
                 },
                 "proof_query": {
                     "type": "object",
-                    "description": "required for class: structural (FORMAT.md §4)",
+                    "description": "required for class: structural — schema (all four fields,"
+                    ' exactly): {tool: "cppgraph.<query>" (registered prefix), args: non-empty'
+                    " mapping (provider-documented, e.g. {symbol:"
+                    ' "<scip identity>"}), expect: {op: "count"|"set-equality"|"superset",'
+                    ' value: ["<scip symbol>"…] for set-equality and superset, a non-negative'
+                    " int for count}, provider_version: non-empty string}. Full contract:"
+                    " FORMAT.md §4",
                 },
                 "source": {
                     "type": "string",
@@ -1342,6 +1472,30 @@ TOOLS = [
                 " pass exact identities or name fragments — ambiguous/not_found returns"
                 " candidates."
             ),
+        ),
+    },
+    {
+        "name": "resolve_anchors",
+        "description": (
+            "Resolve anchor refs DRY — the exact resolution the note tool performs at write time"
+            " (same provider, same fragment rules, same diagnostics): each ref reports its"
+            " resolved SCIP identity, or its refusal — the ambiguous candidates, a deterministic"
+            " did-you-mean when the id is a strict prefix of exactly one existing id, or the"
+            " not-found reason. Fail-closed: resolution STOPS at the first provider failure"
+            " (no store, a broken spawn) — the remaining refs report nothing, the registry is"
+            " unusable. Nothing is written; use it to settle a refused note's anchors"
+            " (E-MCP-ANCHOR) without resubmitting the whole note (FORMAT.md §6)."
+        ),
+        "inputSchema": _schema(
+            {
+                "anchors": {
+                    "type": "array",
+                    "items": _str(description="exact SCIP symbol or a resolvable ref"),
+                    "description": "anchor refs to resolve, in order; each gets its own result line",
+                },
+                "repo_root": _str(description="path to the code repo checkout"),
+            },
+            ["anchors", "repo_root"],
         ),
     },
     {
@@ -1707,6 +1861,7 @@ TOOLS = [
 
 _TOOL_BY_NAME = {
     "note": _tool_note,
+    "resolve_anchors": _tool_resolve_anchors,
     "verify": _tool_verify,
     "doubt": _tool_doubt,
     "undoubt": _tool_undoubt,
@@ -1763,14 +1918,17 @@ def _tools_call(params: dict, msg_id) -> dict:
     if not isinstance(arguments, dict):
         return _error_response(msg_id, -32602, "params.arguments must be an object")
     try:
-        text = tool(arguments)
+        outcome = tool(arguments)
     except WriteError as exc:
         return _result(msg_id, "\n".join(diag.render() for diag in exc.diags), is_error=True)
     except (IndexingError, CheckFailure) as exc:
         return _result(msg_id, exc.diag.render(), is_error=True)
     except Exception as exc:  # noqa: BLE001 — the server must survive any tool crash
         return _error_response(msg_id, -32603, f"Internal error: {exc!r}")
-    return _result(msg_id, text)
+    # a tool may report partial success (some refs resolved, some refused) as
+    # a (text, is_error) pair; a plain str return is unconditionally success
+    text, is_error = outcome if isinstance(outcome, tuple) else (outcome, False)
+    return _result(msg_id, text, is_error=is_error)
 
 
 def _dispatch(message: dict) -> dict | None:

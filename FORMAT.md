@@ -86,9 +86,17 @@ References between events are always **ULIDs**, never file paths.
 
 ## 4. Shared field semantics
 
+The one-sentence boundary of the claim model: a claim answers "what is TRUE of
+the code", never "what should be done". A recommendation is not knowledge —
+it cannot go stale nor be refuted, and the whole lifecycle (stale/refute/
+verify) rests on verifiability. A discussion's decision is noted as
+`class: decision` once actuated, referencing the factual claims that
+motivated it — never appended to a fact note as its conclusion, and an open
+(unactuated) proposal is refused at write time (`E-DECISION-UNACTED`, §5.1).
+
 | Field | Type | Notes |
 |---|---|---|
-| `format_version` | integer | mandatory on every event file; tools reject unsupported MAJOR versions. Per-file version (§4 `layer`): a layer-1 file carries `1`, a layer-2 file carries `2` — a base may mix both |
+| `format_version` | integer | mandatory on every event file; tools reject unsupported MAJOR versions. Per-file version (§4 `layer`): a layer-1 file carries `1`; a version-2 file is either a layer-2 entry or a `class: decision` claim — a base may mix both |
 | `id` | ULID | = filename ULID |
 | `lineage` | ULID | stable across all versions and events of a lineage |
 | `kind` | enum | `claim` \| `verify` \| `doubt` \| `undoubt` \| `refute` \| `unrefute` \| `same-as` |
@@ -102,7 +110,7 @@ References between events are always **ULIDs**, never file paths.
 | `summary` | string | single line, no control characters, ≤ 120 characters |
 | `questions` | list, optional | claims only: 1–5 non-empty single-line strings — the READER QUESTIONS this claim answers (concept names, behaviours, decisions — specific, never generic like "How does this work?"); exact-duplicate strings rejected within a list; no semantics in the fold, the anchors or lineage identity — the index FTS matches a claim through its questions and surfaces the matched question |
 | `keywords` | list, optional | claims only: 1–10 non-empty single-line strings — the ALTERNATE VOCABULARY a reader might query with (synonyms, domain terms, event/test/component names); exact-duplicate strings rejected within a list; no semantics in the fold, the anchors or lineage identity — the index FTS matches a claim through its keywords and surfaces the matched keyword |
-| `evidence` | list | pointers proving a statement (graph query, file range, test name, URL); mandatory and non-empty on `.verify` (for a structural target it includes the replay line on match, or the `proof not replayed` qualifier when the provider is unavailable or the tool is unsupported — see §5.2); optional on `.doubt`/`.undoubt`/`.refute`/`.unrefute`/`.same-as`; on `.claim` allowed only when `layer: 2` (the backfill fix-reference carrier — docs/FORMAT_AMENDMENT_LAYER2.md §6); v1 accepts free strings, a structured locator form (`{kind, ref, digest?, range?}`) is reserved for later — the writer normalizes, never the agent's raw prose alone |
+| `evidence` | list | pointers proving a statement (graph query, file range, test name, URL); mandatory and non-empty on `.verify` (for a structural target it includes the replay line on match, or the `proof not replayed` qualifier when the provider is unavailable or the tool is unsupported — see §5.2); optional on `.doubt`/`.undoubt`/`.refute`/`.unrefute`/`.same-as`; on `.claim` allowed only on the two carriers — `layer: 2` (the backfill fix-reference carrier, OPTIONAL there — docs/FORMAT_AMENDMENT_LAYER2.md §6) and `class: decision` (MANDATORY and non-empty there: the EXTERNAL reference where the decision is actée — a ticket id, PR, commit; a decision without one is refused `E-DECISION-UNACTED`, §5.1); v1 accepts free strings, a structured locator form (`{kind, ref, digest?, range?}`) is reserved for later — the writer normalizes, never the agent's raw prose alone |
 | `anchors` | list | `{provider, identity, fingerprint, snapshot?}`; `snapshot` is provider-typed (code: `{edges, neighbours}`) |
 | `snapshots` | mapping | `.verify` only — this event's own suspect snapshot keyed by anchor identity, same per-anchor value shape as the claim's anchor snapshots |
 | `layer` | integer, optional, claim-only | `1` \| `2`; absent ≡ `1`. `2` marks an event/cause entry — a failure-signature knowledge record (docs/FORMAT_AMENDMENT_LAYER2.md) — and REQUIRES the layer-2 provenance block (`origin`, `entry_kind`, `task_id`, `revision`, `error_class`, all mandatory together iff `layer: 2`). Query/injection metadata only: no semantics in the fold, the anchors or lineage identity; a v2+ claim version of a layer-2 lineage repeats the layer-2 fields (per-version content, like every claim field). A `layer: 2` file carries `format_version: 2` (per-file version — the bump is how an old install refuses the file with the one clean unsupported-version refusal instead of field-by-field noise; docs/FORMAT_AMENDMENT_LAYER2.md §2.1) |
@@ -187,7 +195,7 @@ accepted files use block style throughout.
 
 | Kind | Required | Optional | Forbidden |
 |---|---|---|---|
-| `claim` | `class`, `source`, `summary`, `statement`, `anchors` (unless unanchored), `recorded_at`, `unanchored`; conditional `unanchored_reason` (iff `unanchored`), `proof_query` (iff `class: structural`), `reason` (v2+ or `contradicts`), layer-2 block `origin`/`entry_kind`/`task_id`/`revision`/`error_class` (all together iff `layer: 2`), `evidence` (iff `layer: 2` — the backfill fix-reference carrier) | `name`, `effort` (iff `source: llm`), `cost_tokens`, `contradicts` (⇒ `reason`), `questions`, `keywords`, `reprocase` (iff `layer: 2`) | `targets`, `actor`, `model`, `verified_at`, `snapshots` |
+| `claim` | `class`, `source`, `summary`, `statement`, `anchors` (unless unanchored), `recorded_at`, `unanchored`; conditional `unanchored_reason` (iff `unanchored`), `proof_query` (iff `class: structural`), `reason` (v2+ or `contradicts`), layer-2 block `origin`/`entry_kind`/`task_id`/`revision`/`error_class` (all together iff `layer: 2`), `evidence` (iff `layer: 2` — the backfill fix-reference carrier — or `class: decision`, MANDATORY and non-empty there) | `name`, `effort` (iff `source: llm`), `cost_tokens`, `contradicts` (⇒ `reason`), `questions`, `keywords`, `reprocase` (iff `layer: 2`) | `targets`, `actor`, `model`, `verified_at`, `snapshots` |
 | `verify` | `targets`, `source`, `verified_at`, `evidence` (non-empty), `snapshots` | `name`, `effort` (iff `source: llm`) | `actor`, `model`, `reason`, `contradicts`, `summary`, `statement`, `anchors`, `class`, `unanchored`, `cost_tokens`, `recorded_at`, `layer`, `origin`, `entry_kind`, `task_id`, `revision`, `error_class`, `reprocase` |
 | `doubt` | `targets` (a verify ULID), `source`, `reason`, `recorded_at` | `name`, `effort` (iff `source: llm`), `evidence` | `actor`, `model`, `verified_at`, `snapshots`, `anchors`, `summary`, `statement`, `class`, `contradicts`, `cost_tokens`, `layer`, `origin`, `entry_kind`, `task_id`, `revision`, `error_class`, `reprocase` |
 | `undoubt` | `targets` (the doubt's ULID), `source`, `reason`, `recorded_at` | `name`, `effort` (iff `source: llm`), `evidence` | `actor`, `model`, `verified_at`, `snapshots`, `anchors`, `summary`, `statement`, `class`, `contradicts`, `cost_tokens`, `layer`, `origin`, `entry_kind`, `task_id`, `revision`, `error_class`, `reprocase` |
@@ -214,11 +222,12 @@ style throughout (see §4 "YAML canonicalization" and "Fields per kind").
 ### 5.1 `.claim` (every version, v1 and vN)
 
 ```yaml
-format_version: 2               # layer-2 entries carry 2; layer-1 claims carry 1
+format_version: 2               # version-2 files: layer-2 entries and decision
+                               #   claims; every other claim carries 1
 id: "01JA4QX…"                 # version ULID = filename
 lineage: "01J8Z3K…"
 kind: claim
-class: semantic                # structural | semantic
+class: semantic                # structural | semantic | decision
 source: llm                    # human | llm | graph
 name: "glm-5p3-flash"          # optional: git user.name when human, model name when llm
 effort: high                   # optional, ONLY when source is llm: low | medium | high
@@ -242,7 +251,7 @@ recorded_at:
 unanchored: false
 unanchored_reason: null        # must be null or omitted when unanchored: false;
                                #   a non-empty string when unanchored: true
-proof_query: null              # null for class: semantic; non-null mapping for
+proof_query: null              # null unless class: structural; non-null mapping for
                                #   class: structural, keys tool/args/expect/provider_version
                                #   # {tool: cppgraph.calls, args: {symbol: "…"}, expect: {op: count, value: 3}, provider_version: "…"}
 contradicts: null              # a version ULID; mandatory with reason below
@@ -272,7 +281,18 @@ is null or omitted; if `contradicts` is set then `reason` must be set
 (one-directional — `reason` may be set with a null `contradicts`); `class:
 structural` ⇒ non-null `proof_query`; `class: structural` together with
 `unanchored: true` is rejected (a structural claim states a graph fact — it must
-anchor and can go stale); v2+ (`id != lineage`) ⇒ non-null
+anchor and can go stale); `class: decision` ⇒ non-empty `evidence`
+(`E-DECISION-UNACTED` — the actuated external reference; see the decision
+subsection below); `class: decision` ⇒ `format_version: 2`
+(`E-VERSION` — the version bump is how an old install refuses a decision
+claim with the one clean unsupported-version refusal instead of field-level
+noise; the same version-coupling pattern as the layer-2 marking); `class: decision` together with `layer: 2` is rejected
+(`E-LAYER2-STRUCTURAL` — a panne's remedy is a fact of what fixed it, never a
+design decision); `class: decision` with a non-null `proof_query` is rejected
+(`E-PROOFQUERY` — the structural machinery stays `class: structural` only);
+`class: decision` with `unanchored: true` is ALLOWED (a decision may reference
+a ticket without code anchors — the ordinary `unanchored` rules apply
+unchanged, with their own flag semantics); v2+ (`id != lineage`) ⇒ non-null
 `reason`, independent of `contradicts`; every `code` anchor carries a non-null
 `snapshot` with `edges` and `neighbours`, while unanchored claims have no
 anchors and no snapshots; anchor identities are unique within a claim (a
@@ -299,15 +319,19 @@ ALLOWED (redwood invents no anchors; the ordinary `unanchored` rules apply,
 surfaced as `W-LAYER2-UNANCHORED`). The layer-2 marking is version-coupled
 (per-file version, docs/FORMAT_AMENDMENT_LAYER2.md §2.1): a `layer: 2` claim
 carries `format_version: 2`, and `format_version: 2` is valid ONLY on a claim
-carrying `layer: 2` with the full block — a base may mix v1 and v2 files, and
-nothing else about version 1 changes.
+carrying `layer: 2` with the full block or a `class: decision` claim (the
+decision class shares the version bump — an old install refuses either with
+the one clean unsupported-version refusal; a v1 file carrying `class:
+decision` is refused `E-VERSION`), and nothing else about version 1 changes.
 
 ### Layer-2 entries — semantics beyond the fields
 
 - **Per-file versioning** (docs/FORMAT_AMENDMENT_LAYER2.md §2.1): a layer-2
   event file carries `format_version: 2`, a layer-1 file carries `1` — a base
   may mix both, nothing else about version 1 changes, and no existing data
-  migrates. The bump is the announcement: an old masora install (supporting
+  migrates. (A version-2 file may also be a `class: decision` claim — same
+  bump, same clean old-install refusal; the decision class is NOT a layer-2
+  entry.) The bump is the announcement: an old masora install (supporting
   major 1 only) refuses a v2 file at the version gate with the clean
   `E-VERSION` refusal (`unsupported format_version 2 (supported majors: [1])`)
   instead of `E-SCHEMA: unknown field …` per layer-2 field. Reading layer-2
@@ -330,6 +354,71 @@ nothing else about version 1 changes.
   never migrated); `entry_kind`/`error_class` join the matchable vocabulary
   only through the keyed filter path — the content FTS (summary + statement,
   questions/keywords union) is not diluted with them.
+
+### Decision claims — semantics beyond the fields
+
+`class: decision` records a DECIDED design decision about the code — never an
+open proposal. The class exists because the base's whole lifecycle (stale/
+refute/verify) rests on verifiability: a recommendation or an open proposal is
+verifiable by nobody — it cannot go stale nor be refuted — and would poison
+that lifecycle silently.
+
+- **The actuation gate.** A decision claim MANDATORILY carries a non-empty
+  `evidence` list holding the EXTERNAL reference where the decision was actée
+  (a ticket id, a PR, a commit). A decision without an actuated reference is
+  refused with `E-DECISION-UNACTED` — and that refusal is deliberate design:
+  an open/unactuated proposal must NOT be writable as a decision. A proposal
+  under discussion has no place in the base; when it is decided AND actuated,
+  it becomes a decision claim. The `evidence` row of §4 reconciles the two
+  carriers: evidence is normally layer-2-only; `class: decision` is the second
+  legitimate carrier (mandatory there, optional on layer 2).
+- **Version coupling** (the layer-2 pattern, docs/FORMAT_AMENDMENT_LAYER2.md
+  §2.1): a decision claim carries `format_version: 2`; a v1 file carrying
+  `class: decision` is refused `E-VERSION`, and a v2 file that is neither a
+  full layer-2 entry nor a decision claim stays rejected (`E-LAYER2-SCHEMA`).
+  A base may mix v1 (e.g. semantic) and v2 (layer-2 or decision) files; an
+  old install reading a decision claim fails at the version gate with the
+  one clean unsupported-version refusal — never field-level noise. A decision
+  claim is NOT a layer-2 entry: the keyed layer-2 lookup never returns it.
+- **Lifecycle is unchanged.** A decision lineage folds, anchors, dedups
+  (`same-as`) and refutes exactly like any other claim — no new event kind, no
+  enum change beyond the `class` value itself.
+- **What verify means for a decision.** Verifying a decision re-checks that
+  the reference still exists and still actuates the decision (the ticket is
+  real and points at the decision; the PR landed; the commit is in history).
+  The CODE STATE the decision decided may drift independently: a decision
+  SHOULD anchor the code it shaped when anchors are available, and staleness
+  of that code is computed through the anchors exactly as for any claim
+  (`suspect`/`stale`); an unanchored decision (allowed — see the cross-field
+  rules) carries only its reference and cannot report code drift.
+- **`class: decision` + `layer: 2` is rejected** (`E-LAYER2-STRUCTURAL`): a
+  panne's remedy is a FACT of what fixed it, not a decision — the layer-2
+  entry records the failure signature and its fix evidence, never a design
+  choice. **`class: decision` + structural machinery** (a non-null
+  `proof_query`) is likewise rejected: the decision class carries a settled
+  choice, not a replayable graph fact.
+
+### The normative-language lint (`W-CLAIM-NORMATIVE`)
+
+`check` runs a heuristic WARNING — never a refusal (a lint that misfires must
+not block a legitimate fact) — on a `semantic`, layer-1 claim whose STATEMENT
+contains a normative marker. Matching rule: every marker is matched
+case-insensitively as a WHOLE word or phrase (`\b`-bounded at both ends) —
+the boundaries can only narrow the match, never widen it; the deliberate
+tradeoff is that inflected forms (`recommendations`, `consequences for`)
+are NOT matched (a heuristic lint may miss, never misfire):
+
+- EN: `should`, `it would be better`, `recommendation`, `consequence for`
+- FR: `il faudrait`, `on devrait`, `il serait préférable`, `recommandation`
+
+The warning text points at the boundary: masora holds facts ("what is true of
+the code"); a decided course of action lives in `class: decision` with its
+reference. Layer-2 and decision claims are EXEMPT — their statements have
+different natures by contract (a layer-2 remedy line is the fact of what
+fixed it; a decision records a settled choice). The lint reads the statement
+ONLY, never the summary (the summary is the injected one-liner; keeping the
+scope to the statement is deliberate — the statement is where a
+recommendation hides).
 
 ### 5.2 `.verify`
 
@@ -514,7 +603,9 @@ refuses up front with `E-NOT-A-BASE` and nothing below runs.
    per kind"), including all cross-field rules.
 3. `format_version` must equal a supported integer version
    (`1` for layer-1 files, `2` for layer-2 files — per-file version, a base
-   may mix both); a tool rejects files whose major version it does not
+   may mix both; a version-2 file is a layer-2 entry or a `class: decision`
+   claim — a v1 file carrying `class: decision` is refused `E-VERSION`);
+   a tool rejects files whose major version it does not
    support with the one clean unsupported-version refusal (`E-VERSION` names
    the seen version and the supported majors) — an old install reading a
    layer-2 file fails there, never with field-by-field unknown-field noise.

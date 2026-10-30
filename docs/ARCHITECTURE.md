@@ -37,7 +37,9 @@ FTS (`index`, searched by `search`).
   the walk does not look inside them (provider-documented mapping, §4).
 - `schema.py` holds per-kind REQUIRED/OPTIONAL/FORBIDDEN field tables and the
   cross-field rules (§4 "Fields per kind", §5): `format_version` must equal 1
-  (`E-VERSION`), `unanchored`/`anchors`/`proof_query`/`contradicts`/`reason`
+  or 2 (`E-VERSION`; version 2 is a layer-2 entry or a `class: decision`
+  claim — a v1 decision claim is refused `E-VERSION`, the layer-2 coupling
+  pattern), `unanchored`/`anchors`/`proof_query`/`contradicts`/`reason`
   coupling, summary ≤ 120 single-line chars (`E-SUMMARY`), timestamp shape
   `{commit, graph_commit, lines?}` with full 40-hex SHAs (`E-TIMESTAMP`) —
   the optional `lines` fork-point stamp accepting a mapping of line ref →
@@ -126,6 +128,13 @@ FTS (`index`, searched by `search`).
 7. `W-REPLAY` when structural claims exist and no provider is wired — at
    `check_base` level this is the pass-level warning; the CLI's separate
    replay pass (below) replaces it with per-claim outcomes when it runs.
+7b. The normative-language lint over claim statements: a `semantic`, layer-1
+   claim whose statement carries a normative marker (EN `should`/
+   `it would be better`/`recommendation`/`consequence for`, FR `il faudrait`/
+   `on devrait`/`il serait préférable`/`recommandation`) warns
+   `W-CLAIM-NORMATIVE` — WARNING only, never a refusal; layer-2 and decision
+   claims are exempt; the summary is not linted (statement only, FORMAT.md
+   §5.1).
 8. Activity fixed point, then per-lineage fold; a v2+ version without a
    founder is warned (`W-FOUNDER`) and excluded from resolution (§7.8).
 9. The `same-as` semantic pass (DESIGN-replay-recheck-same-as.md §4), over
@@ -891,7 +900,9 @@ are the other two). The block directs the agent to:
   re-verifies it first and records the result (§10.2's lazy verification);
 - note at the §10.3 capture triggers, rendered as imperatives: a user
   correction (`source: human`), validated non-obvious behaviour (verified
-  with evidence), pitfalls, decisions from discussions, costly
+  with evidence), pitfalls, decisions from discussions (a DECIDED decision is
+  noted as `class: decision` with its actuated reference — never an open
+  proposal, and never folded into a fact note as its conclusion), costly
   establishments, and the before-compaction/session-end sweep;
 - note well: `summary` is the ≤ 120-character injected one-liner,
   `statement` the full explanation, anchors on every symbol whose change

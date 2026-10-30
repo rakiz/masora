@@ -237,8 +237,8 @@ def test_layer2_with_version_1_rejected():
 
 
 def test_layer1_claim_with_version_2_rejected():
-    """format_version 2 MUST carry layer: 2 with the full block — a plain
-    layer-1 claim stays at version 1."""
+    """format_version 2 MUST carry layer: 2 with the full block OR class:
+    decision — a plain layer-1 semantic claim stays at version 1."""
     data = make_claim(ULID_L1, format_version=2)
     expect_error(data, "claim", E_LAYER2_SCHEMA)
 

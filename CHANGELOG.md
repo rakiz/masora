@@ -8,6 +8,45 @@
 
 ## [Unreleased]
 
+### Added
+
+- **Write quality: the decision claim class and the normative-language lint**
+  (the maintainer's feedback on recommendations poisoning the verifiability
+  lifecycle):
+  - `class: decision` — a third claim class recording a DECIDED design
+    decision about the code, never an open proposal. It mandatorily carries a
+    non-empty `evidence` list — the EXTERNAL reference (ticket id, PR,
+    commit) where the decision was actuated; a decision without one is
+    refused with the new `E-DECISION-UNACTED` (the deliberate gate: an open
+    proposal is verifiable by nobody — it cannot go stale nor be refuted).
+    `evidence` on a claim is now allowed on the two carriers only: `layer: 2`
+    (optional, the backfill fix-reference carrier) or `class: decision`
+    (mandatory). `decision` + `layer: 2` is rejected (`E-LAYER2-STRUCTURAL` —
+    a panne's remedy is a fact, not a decision); `decision` + `proof_query`
+    is rejected (`E-PROOFQUERY`); `decision` + `unanchored` stays allowed. A
+    decision lineage folds, dedups and verifies like any other claim — verify
+    re-checks that the reference still exists and actuates the decision,
+    while the code it decided drifts independently through its anchors.
+  - `W-CLAIM-NORMATIVE` — a checker-level WARNING (never a refusal) on a
+    `semantic`, layer-1 claim whose statement carries a normative marker
+    (EN: `should`, `it would be better`, `recommendation`, `consequence for`;
+    FR: `il faudrait`, `on devrait`, `il serait préférable`,
+    `recommandation`) — every marker matched case-insensitively as a whole
+    word/phrase (`\b`-bounded; inflected forms like `recommendations`
+    deliberately not matched: the lint may miss, never misfire). Layer-2 and
+    decision claims are exempt; the summary is not linted (statement only).
+  - **Version coupling (review fix)**: a `class: decision` claim MUST carry
+    `format_version: 2` — a v1 file carrying it is refused `E-VERSION`
+    naming the class and the version remedy (the layer-2 coupling pattern:
+    the bump is how an old install refuses a decision claim with the one
+    clean unsupported-version refusal instead of field-level noise). A v2
+    file is a layer-2 entry OR a decision claim; v2 non-claim and
+    v2-without-either stay rejected as before. A decision claim is NOT a
+    layer-2 entry — the keyed layer-2 lookup never returns it.
+  - FORMAT.md: the one-sentence boundary stated in §4 — a claim answers
+    "what is TRUE of the code", never "what should be done" (also in
+    `masora/schema.py`'s docstring).
+
 ### Removed
 
 - **Dead code swept (zero callers, verified by AST scan + grep over

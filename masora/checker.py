@@ -21,6 +21,7 @@ from .diagnostics import (
     E_TOMBSTONED,
     E_ULID,
     E_YAML,
+    W_CLAIM_NORMATIVE,
     W_DANGLING,
     W_FOUNDER,
     W_LAYER2_UNANCHORED,
@@ -45,6 +46,31 @@ ALLOWED_TARGET_KINDS = {
     "unrefute": frozenset({"refute"}),
     "same-as": frozenset({"claim"}),
 }
+# The normative-language lint (W-CLAIM-NORMATIVE): heuristic markers that a
+# `semantic` claim's statement reads as a recommendation rather than a fact.
+# EVERY marker is \b-word-bounded at both ends (case-insensitive) — a whole-
+# word/whole-phrase match that can never widen, only narrow; the deliberate
+# tradeoff is that inflected forms ("recommendations", "consequences for")
+# are NOT matched — a heuristic lint may miss, never misfire on a
+# legitimate fact. The summary is deliberately NOT linted — it is the
+# injected one-liner derived from the statement, and the lint keeps to the
+# statement (documented scope, FORMAT.md §5.1).
+NORMATIVE_STATEMENT_RE = re.compile(
+    r"\bshould\b"
+    r"|\bit would be better\b"
+    r"|\brecommendation\b"
+    r"|\bconsequence for\b"
+    r"|\bil faudrait\b"
+    r"|\bon devrait\b"
+    r"|\bil serait préférable\b"
+    r"|\brecommandation\b",
+    re.IGNORECASE,
+)
+NORMATIVE_MESSAGE = (
+    "the statement reads as a recommendation — masora holds facts (what is TRUE of the"
+    " code, never what should be done); a decided course of action is noted as"
+    " class: decision with its actuated reference, an open proposal has no place in the base"
+)
 
 
 @dataclass(frozen=True)
@@ -170,6 +196,21 @@ def check_base(base_dir: Path) -> CheckResult:
                     f"layer-2 claim {record.id} is unanchored — permitted (redwood invents no"
                     " anchors) but the entry cannot participate in code→problem navigation"
                     " until a later version anchors it",
+                    record.path,
+                )
+            )
+        if (
+            record.kind == "claim"
+            and record.claim_class == "semantic"
+            and record.layer != 2
+            and record.statement is not None
+            and NORMATIVE_STATEMENT_RE.search(record.statement)
+        ):
+            diags.append(
+                Diag(
+                    "warning",
+                    W_CLAIM_NORMATIVE,
+                    f"claim {record.id}: {NORMATIVE_MESSAGE}",
                     record.path,
                 )
             )

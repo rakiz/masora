@@ -123,14 +123,22 @@ FORBIDDEN (present, even as `null` → rejected).
   only. Whether a layer-2 entry with an independently resolvable proof should
   be admitted later is deferred with the rest of the structural question —
   fail-closed today.
+- `layer: 2` + `class: decision` is rejected (same `E-LAYER2-STRUCTURAL`
+  code): a panne's remedy is a FACT of what fixed it, never a design
+  decision; a decision is layer-1 and carries its actuated reference in its
+  own `evidence` list (FORMAT.md §5.1).
 - `layer: 2` + `unanchored: true` is ALLOWED (the redwood no-invented-anchors
   posture — the ordinary `unanchored`/`unanchored_reason` rules apply
   unchanged, surfaced as `W-LAYER2-UNANCHORED`).
 - `reprocase` present without `layer: 2` is rejected (same
   either-fully-marked rule).
 - **Version coupling** (§2.1): `layer: 2` on a `format_version: 1` file is
-  rejected, and `format_version: 2` on a file that is not a claim carrying
-  `layer: 2` with the full block is rejected — both `E-LAYER2-SCHEMA`.
+  rejected, and `format_version: 2` on a file that is neither a claim
+  carrying `layer: 2` with the full block nor a `class: decision` claim is
+  rejected — both `E-LAYER2-SCHEMA`. (The decision class shares the version
+  bump by the same pattern: a v1 file carrying `class: decision` is refused
+  `E-VERSION` — FORMAT.md §5.1 — but a decision claim is NOT a layer-2
+  entry.)
 
 ## 3. Semantic mapping (redwood shape → FORMAT vocabulary)
 
@@ -230,7 +238,10 @@ FORBIDDEN (present, even as `null` → rejected).
   the fix reference (commit / PR / test) recorded as free-string `evidence`
   items (v1 accepts free strings — the structured locator form stays
   reserved). `evidence` is consequently OPTIONAL on claims IFF `layer: 2`
-  (the fix-reference carrier) and stays forbidden on every layer-1 claim.
+  (the fix-reference carrier) or `class: decision` (MANDATORY there — the
+  actuated decision reference, the decision class being the second legitimate
+  evidence carrier; FORMAT.md §4, §5.1) and stays forbidden on every other
+  layer-1 claim.
   Backfilled entries obey every other rule of this amendment: full provenance
   block, all-or-nothing marking, unanchored-until-resolvable, and the
   ordinary fold/lifecycle afterwards. This is the intended seeding path for a
@@ -265,7 +276,7 @@ two-way sync):
 | Code | Meaning |
 |---|---|
 | `E-LAYER2-SCHEMA` *check* | The layer-2 marking is incomplete or ill-formed: `layer: 2` without a mandatory `origin`/`entry_kind`/`task_id`/`revision`/`error_class`, any layer-2 field present on a claim without `layer: 2` (either the full marking or none of it), any layer-2 field on a non-claim kind, `layer: 2` on a `format_version: 1` file, `format_version: 2` on a file that is not a full layer-2 claim (§2.1), `layer` outside 1/2, `entry_kind` outside the enum, or an empty/multi-line value where a non-empty single-line string is required. |
-| `E-LAYER2-STRUCTURAL` *check* | `layer: 2` together with `class: structural` (an event/cause entry is never a replayable graph fact). |
+| `E-LAYER2-STRUCTURAL` *check* | `layer: 2` together with `class: structural` (an event/cause entry is never a replayable graph fact), or `layer: 2` together with `class: decision` (a panne's remedy is a fact of what fixed it, never a design decision — FORMAT.md §5.1). |
 | `W-LAYER2-UNANCHORED` *check* | A layer-2 claim is written `unanchored` — permitted (redwood invents no anchors; the `unanchored` flag is the validity signal) but surfaced: the entry cannot participate in code→problem navigation until a later version anchors it. |
 | `E-KEYED-LAYER` *search/mcp* | A keyed layer-2 lookup passed a malformed filter: an unknown filter field, or an empty/non-string value (`E-LAYER2-CONFIDENCE` was never implemented — its field was removed before adoption). |
 

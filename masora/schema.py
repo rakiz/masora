@@ -1,4 +1,10 @@
-"""Per-kind frontmatter schema validation (FORMAT.md §4, §5)."""
+"""Per-kind frontmatter schema validation (FORMAT.md §4, §5).
+
+The claim model's one-sentence boundary: a claim answers "what is TRUE of
+the code", never "what should be done" — a discussion's decision is noted
+as `class: decision` when actuated, referencing the factual claims that
+motivated it, never appended to a fact note as its conclusion.
+"""
 
 from __future__ import annotations
 
@@ -7,6 +13,7 @@ from dataclasses import dataclass
 
 from .diagnostics import (
     E_ANCHOR,
+    E_DECISION_UNACTED,
     E_FILENAME,
     E_KEYWORDS,
     E_LAYER2_SCHEMA,
@@ -25,7 +32,7 @@ from .diagnostics import (
 from .ulid import UlidError, validate_ulid
 
 KINDS = frozenset({"claim", "verify", "doubt", "undoubt", "refute", "unrefute", "same-as"})
-CLAIM_CLASS_VALUES = frozenset({"structural", "semantic"})
+CLAIM_CLASS_VALUES = frozenset({"structural", "semantic", "decision"})
 SOURCE_VALUES = frozenset({"human", "llm", "graph"})
 # `graph` provenance is reserved for deriving tools; the MCP write path never
 # emits it (MASORA_DESIGN.md §12.10).
@@ -34,10 +41,11 @@ EFFORT_VALUES = frozenset({"low", "medium", "high"})
 PROVIDER_VALUES = frozenset({"code"})
 EXPECT_OPS = frozenset({"set-equality", "count", "superset"})
 # Per-file format versioning (FORMAT.md §7.3): layer-1 files carry version 1,
-# layer-2 files (docs/FORMAT_AMENDMENT_LAYER2.md §2.1) carry version 2 — the
-# bump is how an OLD install refuses a layer-2 file with the one clean
-# E-VERSION refusal instead of field-by-field unknown-field noise. A base may
-# mix v1 and v2 files; nothing else about version 1 changes.
+# version-2 files (docs/FORMAT_AMENDMENT_LAYER2.md §2.1) are either layer-2
+# entries or `class: decision` claims — the bump is how an OLD install refuses
+# either with the one clean E-VERSION refusal instead of field-by-field
+# unknown-field noise. A base may mix v1 and v2 files; nothing else about
+# version 1 changes.
 SUPPORTED_FORMAT_VERSION = 1
 LAYER2_FORMAT_VERSION = 2
 SUPPORTED_FORMAT_VERSIONS = frozenset({SUPPORTED_FORMAT_VERSION, LAYER2_FORMAT_VERSION})
@@ -238,6 +246,9 @@ class EventRecord:
     revision: str | None = None
     error_class: str | None = None
     reprocase: str | None = None
+    # The claim's statement text (claims only): the normative-language lint
+    # (checker-level W-CLAIM-NORMATIVE) reads it; None on every other kind.
+    statement: str | None = None
 
 
 def validate_event(data: dict, kind: str, path: str) -> EventRecord:
@@ -430,21 +441,40 @@ def _validate_claim(data: dict, event_id: str, lineage: str, path: str) -> Event
 
     layer, layer2_fields = _validate_layer2(data, claim_class, data["format_version"], path)
 
-    # `evidence` on a claim: the layer-2 fix-reference carrier only (a
-    # backfilled entry's commit / PR / test lines, free strings in v1 —
-    # docs/FORMAT_AMENDMENT_LAYER2.md §6); forbidden on every layer-1 claim.
+    # `evidence` on a claim: allowed on the two carriers only — the layer-2
+    # fix-reference carrier (a backfilled entry's commit / PR / test lines,
+    # free strings in v1 — docs/FORMAT_AMENDMENT_LAYER2.md §6, OPTIONAL there)
+    # and `class: decision` (MANDATORY and non-empty there: the actuated
+    # external reference — a ticket id, PR, commit — where the decision was
+    # carried; a decision without one is an open proposal, refused with
+    # E-DECISION-UNACTED). Forbidden on every other claim.
     claim_evidence_count = None
-    if "evidence" in data:
-        if layer != 2:
+    if "evidence" in data or claim_class == "decision":
+        claim_evidence = data.get("evidence")
+        if layer != 2 and claim_class != "decision":
             raise CheckFailure(
                 Diag(
                     "error",
                     E_LAYER2_SCHEMA,
-                    "evidence on a claim requires layer: 2 (the layer-2 fix-reference carrier)",
+                    "evidence on a claim requires layer: 2 (the layer-2 fix-reference carrier)"
+                    " or class: decision (the actuated decision reference)",
                     path,
                 )
             )
-        claim_evidence = data["evidence"]
+        if claim_class == "decision" and (
+            not isinstance(claim_evidence, list) or len(claim_evidence) == 0
+        ):
+            raise CheckFailure(
+                Diag(
+                    "error",
+                    E_DECISION_UNACTED,
+                    "class: decision requires a non-empty evidence list — the EXTERNAL reference"
+                    " (ticket id, PR, commit) where the decision was actuated; an open proposal"
+                    " is not a decision and has no place in the base (it is verifiable by nobody:"
+                    " it cannot go stale nor be refuted)",
+                    path,
+                )
+            )
         if claim_evidence is not None:
             if not isinstance(claim_evidence, list) or any(
                 not isinstance(item, str) for item in claim_evidence
@@ -489,7 +519,8 @@ def _validate_claim(data: dict, event_id: str, lineage: str, path: str) -> Event
             Diag(
                 "error",
                 E_PROOFQUERY,
-                "proof_query must be null or omitted for class: semantic",
+                "proof_query must be null or omitted unless class: structural"
+                f" (got class: {claim_class!r})",
                 path,
             )
         )
@@ -560,6 +591,7 @@ def _validate_claim(data: dict, event_id: str, lineage: str, path: str) -> Event
         revision=layer2_fields.get("revision"),
         error_class=layer2_fields.get("error_class"),
         reprocase=layer2_fields.get("reprocase"),
+        statement=statement,
     )
 
 
@@ -577,7 +609,9 @@ def _validate_layer2(
     invents no anchors (the checker surfaces W-LAYER2-UNANCHORED). No
     verdict/confidence field exists: layer-2 entries record confirmed,
     fixed knowledge only. The version coupling (§2.1): a v2 file MUST carry
-    `layer: 2` with the full block, and `layer: 2` MUST ride `format_version`
+    `layer: 2` with the full block OR `class: decision` (the decision class
+    shares the version bump — an old install refuses it with the same clean
+    E-VERSION refusal), and `layer: 2` MUST ride `format_version`
     2 — the bump is how an old install refuses the file cleanly. Returns
     (layer, the validated layer-2 fields)."""
     raw_layer = data.get("layer")
@@ -607,13 +641,27 @@ def _validate_layer2(
                 path,
             )
         )
-    if version == LAYER2_FORMAT_VERSION and layer != 2:
+    if claim_class == "decision" and version != LAYER2_FORMAT_VERSION:
+        raise CheckFailure(
+            Diag(
+                "error",
+                E_VERSION,
+                f"class: decision requires format_version: {LAYER2_FORMAT_VERSION}"
+                f" (got {version}) — bump the per-file version: the bump is how an OLD"
+                " install refuses a decision claim with the one clean"
+                " unsupported-version refusal instead of field-level noise"
+                " (the layer-2 version-coupling pattern, docs/FORMAT_AMENDMENT_LAYER2.md §2.1)",
+                path,
+            )
+        )
+    if version == LAYER2_FORMAT_VERSION and layer != 2 and claim_class != "decision":
         raise CheckFailure(
             Diag(
                 "error",
                 E_LAYER2_SCHEMA,
                 f"format_version {LAYER2_FORMAT_VERSION} marks a layer-2 event/cause entry"
-                " and requires layer: 2 with the full provenance block"
+                " (or a class: decision claim) and requires layer: 2 with the full"
+                " provenance block when it is not a decision claim"
                 " (docs/FORMAT_AMENDMENT_LAYER2.md §2.1)",
                 path,
             )
@@ -650,6 +698,17 @@ def _validate_layer2(
                 E_LAYER2_STRUCTURAL,
                 "layer: 2 with class: structural is rejected — an event/cause entry is never"
                 " a replayable graph fact (the structural machinery stays layer-1 only)",
+                path,
+            )
+        )
+    if claim_class == "decision":
+        raise CheckFailure(
+            Diag(
+                "error",
+                E_LAYER2_STRUCTURAL,
+                "layer: 2 with class: decision is rejected — a panne's remedy is a FACT of what"
+                " fixed it, never a design decision; a decision is layer-1 and references its"
+                " actuation through its own evidence list",
                 path,
             )
         )

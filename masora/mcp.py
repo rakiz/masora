@@ -53,6 +53,7 @@ from .index import (
     search_result_lines,
     search_symbol_capped,
 )
+from .status import installed_version
 from .ulid import new_ulid
 from .write import (
     WriteError,
@@ -68,7 +69,9 @@ from .write import (
 
 PROTOCOL_VERSION = "2025-06-18"
 SERVER_NAME = "masora"
-SERVER_VERSION = "0.1.0"
+# The package metadata is the single version source of truth — the MCP
+# serverInfo must report the same thing `masora --version` does.
+SERVER_VERSION = installed_version()
 
 # The E-MCP-REPLAY refusal's got-list names at most this many symbols (always
 # with the total count) — a large result set must not bloat the tool output.

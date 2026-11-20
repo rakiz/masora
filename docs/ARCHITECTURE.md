@@ -807,6 +807,36 @@ context per call — the server does no repo discovery):
 | `history` | `id`; optional `base`, `repo_root` (`repo_root` is base-RESOLUTION context only — history never opens the graph provider) | The EXHAUSTIVE event chain of ONE lineage — every version, verify, doubt, undoubt, refute and unrefute in ULID order, one block each with its own activity treatment (`active` / `refuted by <ulid>` / `inactive (…)`) and per-verify `doubted`/`refuted` markers, plus the folded status line (displayed version, verification; resolution renders `not evaluated` with the counterfactual labeled, `none` when every version is refuted) as the footer; anchor states render `not evaluated`. Read-only, computed fresh over the fold — never the index, no provider. The id may be the lineage ULID or any event ULID of the lineage; a unique lineage-id prefix resolves, an ambiguous prefix returns the candidates; unknown → `E-HISTORY-UNKNOWN`. |
 | `recheck` | `id`, `verdict` (`verify`\|`doubt`), `repo_root`; optional `base`, `reason`, `evidence[]`, `source`, `name`, `effort` | Guided re-verification of ONE claim version against the CURRENT checkout + graph (DESIGN-replay-recheck-same-as.md §3.2): the tool collects the evidence mechanically — anchor fingerprints (drift → `E-MCP-DRIFT`, BOTH verdicts refused — owner decision §6.3: doubt vs a new claim version is the agent's call, never an auto-doubt), fresh neighbour snapshots, and for a structural claim a replay of the recorded `proof_query` (match → verify allowed with the replay evidence line; definitive mismatch/not_found → the VERIFY verdict refused `E-MCP-REPLAY`, nothing written, doubt still allowed; provider unavailable or tool unsupported → BOTH verdicts proceed via the honest "proof not replayed" two-step) — then appends exactly ONE event via the verify/doubt write path. verdict `verify` → a fresh `.verify` (snapshots, `verified_at`, mechanical + agent evidence); verdict `doubt` → a fresh `.doubt` targeting the displayed version's newest active verify (reason mandatory). The id resolves like history (claim version ULID / lineage ULID / any event ULID; unique prefix resolves; unknown/ambiguous → `E-HISTORY-UNKNOWN`). The agent decides the verdict — never an auto-verdict. |
 
+The `note` tool has two modes (Phase 9 W1). Founder (no `lineage`) writes
+the lineage's v1 claim as before — its response, field order and refusal
+ordering are unchanged. Amendment (`lineage`: the lineage ULID, a claim
+version ULID, any event ULID of the lineage, or a unique lineage-id prefix)
+writes a NEW claim version of the resolved lineage: `id != lineage` and
+`reason` mandatory (enforced by the dry schema pass, no pre-check). The
+dedicated resolver runs BEFORE the anchor pass — an unknown lineage never
+spends a graph spawn; no displayed version is required, so a fully-refuted
+lineage stays amendable. Refusal order: resolve (`E-MCP-AMEND-UNKNOWN` on
+unknown/ambiguous/founderless, the tombstone ledger consulted BEFORE the
+unknown-id refusal, keyed on the input id — `E-TOMBSTONED` with the
+new-lineage remedy) → alias (`E-MCP-ALIASED` when an active `same-as` points
+the lineage at a canonical twin — amend the canonical instead; a dangling
+alias does not refuse) → founder-absent → tombstone → inheritance → anchors.
+Inheritance (D2, uniform rule: caller restatement wins per field, omission →
+inherited) reads the displayed version — the newest eligible version by ULID
+when nothing displays — and copies `class`, the layer-2 block
+(all-or-nothing), `evidence` (when the source is layer-2 or `class:
+decision`), `questions` and `keywords` (D1); `proof_query` is NEVER
+inherited — a structural amendment requires a fresh one (`E-PROOFQUERY`).
+`format_version` is 2 when the version is layer-2 or the effective class is
+`decision` (D3 — the MCP `class` argument validates `structural`/`semantic`
+only, but an inherited class may be `decision`). The new version is born
+`unverified` and the response states it, with the read-only index-staleness
+note (`W-IDX-STALE` wording — the index is never auto-built) and, for an
+unanchored amendment, the one-way drift-detection loss (D7). The fold
+(`fold.py`), FORMAT.md and the schema layer are untouched: an amendment is
+an ordinary appended `.claim` event that folds, displays and verifies
+exactly per §6.
+
 The write path (`masora/write.py`) is shared by all SIX write tools:
 `resolve_base()` honours an explicit `base` parameter first (a caller-provided
 base always wins), then matches the code repo's `origin` remote (normalized via

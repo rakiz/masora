@@ -6,6 +6,37 @@
       the current state only (release-notes style); the history of how the
       project got there lives between released versions. -->
 
+## [Unreleased]
+
+### Added
+
+- **The `note` amendment mode (a new claim version of an existing lineage)** —
+  an optional `lineage` parameter turns the note into a v2+ claim file in the
+  lineage's existing directory instead of founding a new lineage: the
+  correction path for drift, rewording, re-anchoring and keyword backfill,
+  and the executable form of the E-MCP-DRIFT remedy ("write a new claim
+  version instead"). The `lineage` argument accepts the lineage ULID, any
+  event ULID of the lineage, or a unique prefix (ambiguous → the candidate
+  list, `E-MCP-AMEND-UNKNOWN`; a tombstoned input id refuses E-TOMBSTONED
+  with the record-as-new-lineage remedy; a founder-absent lineage refuses).
+  Resolution runs BEFORE the anchor pass (an unknown lineage never spends a
+  graph spawn). Fields not restated are INHERITED from the displayed version
+  (the newest eligible version when none displays): `class`, the layer-2
+  block, `evidence`, `questions`, `keywords` — `format_version` follows the
+  effective class/marking; `proof_query` is never inherited (a structural
+  amendment must supply a fresh proof, `E-PROOFQUERY`); anchors are full
+  replacement. Restating a field replaces it verbatim. A lineage under an
+  ACTIVE `same-as` alias refuses (`E-MCP-ALIASED` — the write would be
+  invisible; a dangling alias does not refuse; refuting the same-as
+  re-opens amendment). The new version is born `unverified` (fold-provided —
+  re-verify is the trust path); fully-refuted lineages amend; the response
+  prints `version N of lineage <ulid>`, the superseded version, and read-only
+  notes (index staleness; the unanchored one-way drift-detection loss). The
+  founder mode is unchanged: same response lines and field order, `reason`
+  stays absent. (`masora/mcp.py`, `masora/diagnostics.py`,
+  docs/TROUBLESHOOTING.md, docs/AGENT_INSTRUCTIONS.md,
+  masora/skills/masora/SKILL.md, docs/ARCHITECTURE.md, tests/.)
+
 ## 0.9.0 — 2026-10-30
 
 ### Added

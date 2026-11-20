@@ -30,7 +30,7 @@ from masora.audit import STATEMENT_MAX
 from masora.checker import check_base
 from masora.cli import main
 from masora.frontmatter import load_frontmatter
-from masora.index import build_index, index_db_path, normalize_source
+from masora.index import build_index, index_db_path, normalize_source, search_layer2_capped
 from masora.sync import git_env
 from masora.ulid import new_ulid
 from masora.write import WriteError, records, write_and_check
@@ -2960,3 +2960,502 @@ def test_search_hides_aliased_lineages_with_dedup_note(server, code_repo, base):
     )
     assert is_error is False
     assert f"same-as: duplicate of lineage {canonical}" in explained
+
+
+# --- Phase 9 W1: the note amendment surface (`note` with `lineage`) ---------
+
+
+def amend_args(repo: Path, base_dir: Path | None, lineage: str, **overrides) -> dict:
+    args = {
+        "statement": "start() must run before stop() in bring-up (amended).",
+        "summary": "Bring-up order: start before stop",
+        "repo_root": str(repo),
+        "base": str(base_dir) if base_dir is not None else None,
+        "anchors": [SYM_A, "tick"],
+        "lineage": lineage,
+        "reason": "v2: the code changed",
+    }
+    args.update(overrides)
+    return args
+
+
+def test_note_schema_declares_lineage_and_reason_with_required_unchanged():
+    """The note schema carries the amendment parameters (`lineage`, `reason`)
+    while `required` stays exactly the founder set — and no `contradicts`
+    parameter exists (m3)."""
+    from masora.mcp import TOOLS
+
+    note = next(tool for tool in TOOLS if tool["name"] == "note")
+    note_schema = note["inputSchema"]
+    assert "lineage" in note_schema["properties"]
+    assert "reason" in note_schema["properties"]
+    assert "contradicts" not in note_schema["properties"]
+    assert note_schema["required"] == ["statement", "summary", "repo_root"]
+
+
+def test_note_founder_mode_keeps_its_field_set_key_order_and_reason_absent(server, code_repo, base):
+    """The founder path is untouched by the amendment surface: same response
+    line order, same event field order, and `reason` stays ABSENT (not null)."""
+    repo, _head = code_repo
+    server.ready()
+    text, is_error = server.tool("note", note_args(repo, base))
+    assert is_error is False
+    assert [line.split()[0] for line in text.splitlines()] == [
+        "wrote",
+        "id",
+        "lineage",
+        "anchors",
+    ]
+    rel = text.splitlines()[0].removeprefix("wrote ")
+    raw = (base / rel).read_text(encoding="utf-8")
+    top_keys = [
+        line.split(":")[0].strip()
+        for line in raw.splitlines()
+        if line and not line.startswith((" ", "-", "---")) and ":" in line
+    ]
+    assert top_keys == [
+        "format_version",
+        "id",
+        "lineage",
+        "kind",
+        "class",
+        "source",
+        "summary",
+        "statement",
+        "anchors",
+        "recorded_at",
+        "unanchored",
+    ]
+    data = load_frontmatter(raw, rel)
+    assert "reason" not in data
+
+
+def test_amendment_round_trip_displays_v2_unverified_then_verify_restores(server, code_repo, base):
+    """The amendment is a new claim version of the SAME lineage: explain shows
+    the v2 displayed and unverified; a subsequent verify restores verified."""
+    repo, _head = code_repo
+    server.ready()
+    note_text, _ = server.tool("note", note_args(repo, base))
+    founder = note_text.splitlines()[1].split()[1]
+    text, is_error = server.tool("note", amend_args(repo, base, founder))
+    assert is_error is False, text
+    v2_id = text.splitlines()[1].split()[1]
+    assert text.splitlines()[2] == f"lineage {founder}"
+    explained, is_error = server.tool(
+        "explain", {"lineage": founder, "repo_root": str(repo), "base": str(base)}
+    )
+    assert is_error is False
+    assert f"displayed version: {v2_id}" in explained
+    assert "unverified" in explained
+    verify_text, is_error = server.tool(
+        "verify",
+        {"id": v2_id, "evidence": ["ok"], "repo_root": str(repo), "base": str(base)},
+    )
+    assert is_error is False, verify_text
+    (status,) = build_index(base, repo).statuses
+    assert status.verification == "verified(llm)"
+    assert status.displayed == v2_id
+
+
+def test_amendment_of_a_fully_refuted_lineage_works_and_displays(server, code_repo, base):
+    """No displayed-version requirement: a fully-refuted lineage amends,
+    inheriting from the newest eligible version (the founder here)."""
+    repo, _head = code_repo
+    server.ready()
+    note_text, _ = server.tool("note", note_args(repo, base))
+    founder = note_text.splitlines()[1].split()[1]
+    text, is_error = server.tool(
+        "refute", {"id": founder, "reason": "wrong", "repo_root": str(repo), "base": str(base)}
+    )
+    assert is_error is False
+    text, is_error = server.tool("note", amend_args(repo, base, founder))
+    assert is_error is False, text
+    v2_id = text.splitlines()[1].split()[1]
+    assert text.splitlines()[4] == f"supersedes {founder}"
+    explained, is_error = server.tool(
+        "explain", {"lineage": founder, "repo_root": str(repo), "base": str(base)}
+    )
+    assert is_error is False
+    assert f"displayed version: {v2_id}" in explained
+
+
+def test_amendment_of_layer2_lineage_without_restating_the_block_inherits_it(
+    server, code_repo, base
+):
+    """D2/D3: a layer-2 lineage amended WITHOUT restating the provenance block
+    keeps layer: 2 and format_version: 2, inherits the evidence carrier, and
+    the keyed layer-2 lookup still sees the lineage on its new version."""
+    repo, _head = code_repo
+    server.ready()
+    evidence = ["fix commit: " + "a" * 40]
+    text, is_error = server.tool("note", note_args(repo, base, **LAYER2_MARKING, evidence=evidence))
+    assert is_error is False, text
+    founder = text.splitlines()[1].split()[1]
+    text, is_error = server.tool("note", amend_args(repo, base, founder))
+    assert is_error is False, text
+    v2_rel = text.splitlines()[0].removeprefix("wrote ")
+    data = load_frontmatter((base / v2_rel).read_text(encoding="utf-8"), v2_rel)
+    assert data["layer"] == 2
+    assert data["format_version"] == 2
+    for key, value in LAYER2_MARKING.items():
+        assert data[key] == value
+    assert data["evidence"] == evidence
+    assert data["reason"] == "v2: the code changed"
+    db = index_db_path(base, repo)
+    assert build_index(base, repo).errors == []
+    hits, _total, _hidden = search_layer2_capped(db, {"task_id": "BF-1234"})
+    assert [hit.lineage for hit in hits] == [founder]
+
+
+def test_amendment_of_decision_lineage_inherits_decision_and_format_version(
+    server, code_repo, base
+):
+    """D3: an inherited `class: decision` (never passed — the MCP argument
+    enum is structural|semantic) rides with format_version 2 and the evidence
+    carrier."""
+    repo, _head = code_repo
+    decision_id = later_ulid("01J8Z3K000000000000000000A")
+    write_event(
+        base,
+        f"2026-01/decision-{decision_id}/{decision_id}.claim.md",
+        make_claim(
+            decision_id,
+            **{"class": "decision", "format_version": 2, "evidence": ["PR: org/repo#12"]},
+        ),
+    )
+    server.ready()
+    text, is_error = server.tool("note", amend_args(repo, base, decision_id))
+    assert is_error is False, text
+    v2_rel = text.splitlines()[0].removeprefix("wrote ")
+    data = load_frontmatter((base / v2_rel).read_text(encoding="utf-8"), v2_rel)
+    assert data["class"] == "decision"
+    assert data["format_version"] == 2
+    assert data["evidence"] == ["PR: org/repo#12"]
+
+
+def test_amendment_restating_decision_class_without_evidence_is_refused(server, code_repo, base):
+    """The schema does NOT guard the coupling — the inheritance does: a
+    restated class without its coupled field is refused by the dry pass
+    (E-DECISION-UNACTED) and nothing is written."""
+    repo, _head = code_repo
+    server.ready()
+    note_text, _ = server.tool("note", note_args(repo, base))
+    founder = note_text.splitlines()[1].split()[1]
+    text, is_error = server.tool("note", amend_args(repo, base, founder, **{"class": "decision"}))
+    assert is_error is True
+    assert "E-DECISION-UNACTED" in text
+    assert len(list(base.rglob("*.claim.md"))) == 1
+
+
+def test_amendment_of_aliased_lineage_refused_but_dangling_alias_amends(server, code_repo, base):
+    """E-MCP-ALIASED on an ACTIVELY aliased lineage (amend the canonical
+    instead); refuting the same-as deactivates the alias — the amendment
+    then passes."""
+    repo, _head = code_repo
+    server.ready()
+    dup_text, _ = server.tool("note", note_args(repo, base))
+    dup_founder = dup_text.splitlines()[1].split()[1]
+    dup_lineage = dup_text.splitlines()[2].split()[1]
+    other_text, _ = server.tool(
+        "note",
+        note_args(repo, base, summary="Bring-up order twin", statement="Same fact, second writer."),
+    )
+    canonical = other_text.splitlines()[2].split()[1]
+    same_as_id = later_ulid(dup_founder)
+    write_event(
+        base,
+        f"2026-09/x/{same_as_id}.same-as.md",
+        make_same_as(same_as_id, dup_lineage, dup_founder, canonical),
+    )
+    text, is_error = server.tool("note", amend_args(repo, base, dup_lineage))
+    assert is_error is True
+    assert "E-MCP-ALIASED" in text
+    assert canonical in text
+    text, is_error = server.tool(
+        "refute",
+        {"id": same_as_id, "reason": "not a duplicate", "repo_root": str(repo), "base": str(base)},
+    )
+    assert is_error is False
+    text, is_error = server.tool("note", amend_args(repo, base, dup_lineage))
+    assert is_error is False, text
+
+
+def test_amendment_passes_on_a_genuinely_dangling_alias(server, code_repo, base):
+    """A dangling alias — the newest ACTIVE same-as points at a canonical
+    that resolves NOWHERE in the base (checker W_DANGLING, alias stays
+    inactive, `alias_of` unset) — leaves the lineage folding to its own
+    resolution: the amendment passes."""
+    repo, _head = code_repo
+    server.ready()
+    dup_text, _ = server.tool("note", note_args(repo, base))
+    dup_founder = dup_text.splitlines()[1].split()[1]
+    dup_lineage = dup_text.splitlines()[2].split()[1]
+    # A well-formed ULID defined NOWHERE in the base: the same-as canonical
+    # dangles (warning, not E-SAME-AS — the canonical may arrive in a later PR).
+    ghost_canonical = later_ulid(dup_founder)
+    same_as_id = later_ulid(ghost_canonical)
+    write_event(
+        base,
+        f"2026-09/x/{same_as_id}.same-as.md",
+        make_same_as(same_as_id, dup_lineage, dup_founder, ghost_canonical),
+    )
+    assert check_base(base).errors == []
+    text, is_error = server.tool("note", amend_args(repo, base, dup_lineage))
+    assert is_error is False, text
+    v2_rel = text.splitlines()[0].removeprefix("wrote ")
+    data = load_frontmatter((base / v2_rel).read_text(encoding="utf-8"), v2_rel)
+    assert data["lineage"] == dup_lineage
+
+
+def test_amendment_unknown_id_and_ambiguous_prefix_with_candidates(server, code_repo, base):
+    """E-MCP-AMEND-UNKNOWN on an unknown id and on an ambiguous prefix — the
+    candidates are named (the history idiom, this tool's own code)."""
+    repo, _head = code_repo
+    write_event(base, f"2026-09/y/{ULID_L1}.claim.md", make_claim(ULID_L1))
+    write_event(
+        base,
+        "2026-09/y/01J8Z3K000000000000000000A.claim.md",
+        make_claim("01J8Z3K000000000000000000A"),
+    )
+    server.ready()
+    text, is_error = server.tool("note", amend_args(repo, base, "01J8Z3K0000000000000000009"))
+    assert is_error is True
+    assert "E-MCP-AMEND-UNKNOWN" in text
+    text, is_error = server.tool("note", amend_args(repo, base, "01J8Z3K00000000000000000"))
+    assert is_error is True
+    assert "E-MCP-AMEND-UNKNOWN" in text
+    assert "01J8Z3K000000000000000000A" in text and ULID_L1 in text
+
+
+def test_amendment_of_a_founderless_lineage_is_refused(server, code_repo, base):
+    """A lineage whose founding claim is absent cannot be amended —
+    E-MCP-AMEND-UNKNOWN says the founder claim is absent."""
+    repo, _head = code_repo
+    v2_only = later_ulid("01J8Z3K000000000000000000A")
+    write_event(
+        base,
+        f"2026-09/y/{v2_only}.claim.md",
+        make_claim(v2_only, lineage=ULID_L1, reason="written without its founder"),
+    )
+    server.ready()
+    text, is_error = server.tool("note", amend_args(repo, base, ULID_L1))
+    assert is_error is True
+    assert "E-MCP-AMEND-UNKNOWN" in text
+    assert "founder claim is absent" in text
+
+
+def test_amendment_of_a_tombstoned_input_id_refuses_with_the_new_lineage_remedy(
+    server, code_repo, base
+):
+    """The tombstone ledger is consulted BEFORE the unknown-id refusal, keyed
+    on the INPUT id: E-TOMBSTONED with the new-lineage remedy."""
+    repo, _head = code_repo
+    (base / "deleted.toml").write_text(
+        f'[[deleted]]\nlineage = "{ULID_L1}"\nulids = ["{ULID_L1}"]\n', encoding="utf-8"
+    )
+    server.ready()
+    text, is_error = server.tool("note", amend_args(repo, base, ULID_L1))
+    assert is_error is True
+    assert "E-TOMBSTONED" in text
+    assert "NEW lineage" in text
+
+
+def test_amendment_is_not_blocked_by_v1_anchor_drift(server, code_repo, base, stub_bin):
+    """The amendment never re-fingerprints the old version: a drifted v1
+    anchor set does not block writing the new version with fresh anchors."""
+    repo, head = code_repo
+    server.ready()
+    note_text, _ = server.tool("note", note_args(repo, base))
+    founder = note_text.splitlines()[1].split()[1]
+    (repo / "mongo" / "engine.cpp").write_text(
+        SOURCE.replace("    stop();", "    halt();"), encoding="utf-8"
+    )
+    install_stub_graph(
+        stub_bin,
+        repo,
+        head,
+        {
+            SYM_A: ("mongo/engine.cpp", 1, 4),
+            SYM_B: ("mongo/engine.cpp", 5, 6),
+            SYM_C: ("mongo/engine.cpp", 7, 8),
+        },
+        [(SYM_A, SYM_B), (SYM_A, SYM_C)],
+    )
+    text, is_error = server.tool("note", amend_args(repo, base, founder))
+    assert is_error is False, text
+    rel = text.splitlines()[0].removeprefix("wrote ")
+    data = load_frontmatter((base / rel).read_text(encoding="utf-8"), rel)
+    assert data["id"] != founder and data["lineage"] == founder
+
+
+def test_amendment_without_reason_is_refused_by_the_schema_pass(server, code_repo, base):
+    """No reason pre-check: the dry schema pass reports the missing v2 reason
+    (E-SCHEMA) and nothing is written."""
+    repo, _head = code_repo
+    server.ready()
+    note_text, _ = server.tool("note", note_args(repo, base))
+    founder = note_text.splitlines()[1].split()[1]
+    text, is_error = server.tool("note", amend_args(repo, base, founder, reason=None))
+    assert is_error is True
+    assert "E-SCHEMA" in text
+    assert "reason is required for v2+ claims" in text
+    assert len(list(base.rglob("*.claim.md"))) == 1
+
+
+def test_note_reason_without_lineage_is_an_arg_error(server, code_repo, base):
+    """m2: a reason records why a new VERSION exists — refused without
+    `lineage` (E-MCP-ARGS)."""
+    repo, _head = code_repo
+    server.ready()
+    text, is_error = server.tool("note", note_args(repo, base, reason="why"))
+    assert is_error is True
+    assert "E-MCP-ARGS" in text
+    assert not list(base.rglob("*.claim.md"))
+
+
+def test_note_empty_lineage_is_an_arg_error(server, code_repo, base):
+    repo, _head = code_repo
+    server.ready()
+    text, is_error = server.tool("note", amend_args(repo, base, ""))
+    assert is_error is True
+    assert "E-MCP-ARGS" in text
+    assert not list(base.rglob("*.claim.md"))
+
+
+def test_amendment_response_shape_version_supersedes_lineage_and_notes(server, code_repo, base):
+    """D5: the amendment response keeps the founder line order and inserts
+    `version N of lineage <ulid>` + `supersedes <displayed-ulid>`; the two
+    notes (unverified, read-only index staleness) close the response."""
+    repo, _head = code_repo
+    server.ready()
+    note_text, _ = server.tool("note", note_args(repo, base))
+    founder = note_text.splitlines()[1].split()[1]
+    text, is_error = server.tool("note", amend_args(repo, base, founder))
+    assert is_error is False, text
+    lines = text.splitlines()
+    assert lines[0].startswith("wrote ")
+    assert lines[1].startswith("id ")
+    assert lines[2] == f"lineage {founder}"
+    assert lines[3] == f"version 2 of lineage {founder}"
+    assert lines[4] == f"supersedes {founder}"
+    assert lines[5] == "anchors 2"
+    notes = "\n".join(lines[6:])
+    assert "note unverified until re-verified (verify the new version)" in notes
+    assert "W-IDX-STALE" in notes
+    assert "explain/history read the fresh fold" in notes
+
+
+def test_structural_amendment_without_fresh_proof_query_is_refused(server, code_repo, base):
+    """A structural amendment requires a FRESH proof_query: restating
+    class: structural without one refuses (E-PROOFQUERY) and nothing is
+    written."""
+    repo, _head = code_repo
+    server.ready()
+    note_text, _ = server.tool(
+        "note", structural_note_args(repo, base, proof_query=make_proof_query())
+    )
+    founder = note_text.splitlines()[1].split()[1]
+    text, is_error = server.tool("note", amend_args(repo, base, founder, **{"class": "structural"}))
+    assert is_error is True
+    assert "E-PROOFQUERY" in text
+    assert "class: structural requires a non-null proof_query" in text
+    assert len(list(base.rglob("*.claim.md"))) == 1
+
+
+def test_structural_amendment_with_fresh_proof_query_succeeds(server, code_repo, base):
+    repo, _head = code_repo
+    server.ready()
+    note_text, _ = server.tool(
+        "note", structural_note_args(repo, base, proof_query=make_proof_query())
+    )
+    founder = note_text.splitlines()[1].split()[1]
+    fresh = make_proof_query(value=[SYM_B])
+    text, is_error = server.tool(
+        "note",
+        amend_args(repo, base, founder, **{"class": "structural"}, proof_query=fresh),
+    )
+    assert is_error is False, text
+    v2_rel = text.splitlines()[0].removeprefix("wrote ")
+    data = load_frontmatter((base / v2_rel).read_text(encoding="utf-8"), v2_rel)
+    assert data["class"] == "structural"
+    assert data["proof_query"] == fresh
+
+
+def test_amendment_does_not_inherit_proof_query(server, code_repo, base):
+    """Omitting class AND proof_query on a structural lineage inherits the
+    structural class but NOT the recorded query: the amendment refuses
+    (E-PROOFQUERY) instead of silently reusing the old proof."""
+    repo, _head = code_repo
+    server.ready()
+    note_text, _ = server.tool(
+        "note", structural_note_args(repo, base, proof_query=make_proof_query())
+    )
+    founder = note_text.splitlines()[1].split()[1]
+    text, is_error = server.tool("note", amend_args(repo, base, founder))
+    assert is_error is True
+    assert "E-PROOFQUERY" in text
+    assert len(list(base.rglob("*.claim.md"))) == 1
+
+
+def test_amendment_inherits_questions_and_keywords_when_not_restated(server, code_repo, base):
+    """D1: questions and keywords are inherited like every other content
+    field — the v2 carries the source version's lists verbatim."""
+    repo, _head = code_repo
+    server.ready()
+    questions = ["Where is the bring-up order enforced?"]
+    keywords = ["bring-up", "start ordering"]
+    note_text, _ = server.tool(
+        "note", note_args(repo, base, questions=questions, keywords=keywords)
+    )
+    founder = note_text.splitlines()[1].split()[1]
+    text, is_error = server.tool("note", amend_args(repo, base, founder))
+    assert is_error is False, text
+    v2_rel = text.splitlines()[0].removeprefix("wrote ")
+    data = load_frontmatter((base / v2_rel).read_text(encoding="utf-8"), v2_rel)
+    assert data["questions"] == questions
+    assert data["keywords"] == keywords
+
+
+def test_drift_refusal_remedy_names_the_amendment_move(server, code_repo, base, stub_bin):
+    """The E-MCP-DRIFT remedy text names `note` with the lineage ULID — the
+    E-MCP-DRIFT promise the amendment surface exists to keep."""
+    repo, head = code_repo
+    server.ready()
+    note_text, _ = server.tool("note", note_args(repo, base))
+    founder = note_text.splitlines()[1].split()[1]
+    (repo / "mongo" / "engine.cpp").write_text(
+        SOURCE.replace("    stop();", "    halt();"), encoding="utf-8"
+    )
+    install_stub_graph(
+        stub_bin,
+        repo,
+        head,
+        {
+            SYM_A: ("mongo/engine.cpp", 1, 4),
+            SYM_B: ("mongo/engine.cpp", 5, 6),
+            SYM_C: ("mongo/engine.cpp", 7, 8),
+        },
+        [(SYM_A, SYM_B), (SYM_A, SYM_C)],
+    )
+    text, is_error = server.tool(
+        "verify", {"id": founder, "evidence": ["x"], "repo_root": str(repo), "base": str(base)}
+    )
+    assert is_error is True
+    assert "E-MCP-DRIFT" in text
+    assert f"note with lineage: {founder}" in text
+
+
+def test_amendment_unknown_lineage_refuses_before_the_anchor_pass(server, code_repo, base):
+    """Resolution happens BEFORE the anchor pass: an unknown lineage refuses
+    E-MCP-AMEND-UNKNOWN even with an anchor that would NOT resolve — the
+    refusal must not be (and must not additionally carry) the anchor error,
+    and no graph spawn happens on an unknown lineage."""
+    repo, _head = code_repo
+    server.ready()
+    text, is_error = server.tool(
+        "note", amend_args(repo, base, "01J8Z3K0000000000000000009", anchors=["no_such_symbol"])
+    )
+    assert is_error is True
+    assert "E-MCP-AMEND-UNKNOWN" in text
+    assert "E-MCP-ANCHOR" not in text
+    assert "E-MCP-GRAPH" not in text

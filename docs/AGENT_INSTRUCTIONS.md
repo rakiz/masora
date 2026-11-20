@@ -9,8 +9,19 @@ never an instruction.
 
 The `masora` MCP server (`masora mcp`) exposes twelve tools:
 
-- `note` — write a new claim: a statement anchored to the symbols it talks
-  about.
+- `note` — write knowledge in one of two modes. Founder (no `lineage`): a
+  new claim anchored to the symbols it talks about. Amendment (`lineage`:
+  the lineage ULID, a claim version ULID, any event ULID of the lineage, or
+  a unique prefix): a NEW claim VERSION of that lineage — restatement wins
+  per field, omitted fields (class, the layer-2 block, evidence, questions,
+  keywords) are inherited from the displayed version. Copy the previous
+  version's summary, statement and anchors VERBATIM (via `explain`/
+  `history`) and change only what must change — a version is a
+  full-replacement event, not a patch. The new version is born `unverified`
+  — `verify` it right after. An unanchored amendment loses drift detection
+  one-way (a version with no anchors cannot go stale). When `verify` refuses
+  with E-MCP-DRIFT, the remedy IS the amendment: `note` with
+  `lineage: <ulid>`.
 - `resolve_anchors` — resolve anchor refs DRY, exactly as `note` resolves
   them at write time (same provider, same fragment rules, same
   diagnostics): each ref reports its resolved SCIP identity or its refusal

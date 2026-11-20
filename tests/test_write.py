@@ -499,3 +499,21 @@ def test_proof_query_float_args_round_trip(base):
     assert args["threshold"] == 1.5
     assert isinstance(args["threshold"], float)
     assert "threshold: 1.5" in (base / rel).read_text(encoding="utf-8")
+
+
+# --- Phase 9 W1: the amendment-shaped claim write ----------------------------
+
+
+def test_amendment_write_joins_the_lineage_directory_and_passes_the_post_check(base):
+    """A v2 claim (id != lineage, mandatory reason — what the note amendment
+    mode builds) joins the lineage's single existing directory (FORMAT.md §1)
+    and leaves the base valid."""
+    founder_rel, _warnings = write_and_check(base, make_claim(ULID_L1))
+
+    rel, _warnings = write_and_check(
+        base, make_claim(ULID_V1A, lineage=ULID_L1, reason="v2: correction")
+    )
+
+    assert rel.startswith(founder_rel.rsplit("/", 1)[0] + "/")
+    assert rel.endswith(f"/{ULID_V1A}.claim.md")
+    assert check_base(base).errors == []

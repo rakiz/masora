@@ -182,7 +182,7 @@ dance) and environment sync (PATH, stale main, stale FTS index). The
 recall → write → audit loop itself is validated by both (the base corrected
 the agent at audit; the fail-closed refusals credited every time).
 
-- [ ] W1 — `note` gains a `lineage` parameter → a new claim VERSION of that
+- [x] W1 — `note` gains a `lineage` parameter → a new claim VERSION of that
   lineage (v2+, `id != lineage`, mandatory `reason` — the FORMAT already
   supports it, FORMAT.md §5.1; only the MCP surface was missing). Honors the
   E-MCP-DRIFT promise ("write a new claim version instead"); subsumes
@@ -190,6 +190,15 @@ the agent at audit; the fail-closed refusals credited every time).
   linter, keywords backfill. A new version resets the claim to `unverified`
   (re-verify is the existing trust path). Docs answer the "some lineages
   have 2 versions — how?" question (AGENT_INSTRUCTIONS + skill).
+  → DONE 2026-11-20 (design ×2 rounds + 2 independent design reviews,
+  impl + 2 review rounds): full record in CHANGELOG [Unreleased]. Settled in
+  design: fields not restated INHERIT from the displayed version (class,
+  layer-2 block, evidence, questions, keywords — silent demotion of
+  layer-2/decision lineages was the design review's MAJOR catch);
+  `proof_query` never inherited; anchors full replacement; dedicated
+  resolver, no displayed-version requirement (fully-refuted lineages
+  amend); resolution before the anchor pass; active `same-as` alias refuses
+  (`E-MCP-ALIASED`), dangling does not; founder mode byte-identical.
 - [ ] W2 — environment sync: clone auto-alignment (`fetch` + `ff-only`
   before ANY gc/sync mutation; refuse with a diagnostic naming the remedy
   when ff is impossible — today the E-TOMBSTONED deadlock on a stale main

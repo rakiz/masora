@@ -22,6 +22,8 @@ from .checker import _parse_event_file, discover_event_files
 from .diagnostics import (
     E_HISTORY_UNKNOWN,
     E_KEYED_LAYER,
+    E_MCP_ALIASED,
+    E_MCP_AMEND_UNKNOWN,
     E_MCP_ANCHOR,
     E_MCP_ARGS,
     E_MCP_DRIFT,
@@ -30,12 +32,14 @@ from .diagnostics import (
     E_MCP_REPLAY,
     E_MCP_UNKNOWN_ID,
     E_PROOFQUERY,
+    E_TOMBSTONED,
     W_IDX_STALE,
     W_MCP_PROTO,
     CheckFailure,
     Diag,
 )
 from .explain import ExplainError, _lineage_records, explain_lineage
+from .frontmatter import load_frontmatter
 from .history import HistoryError, history_lineage
 from .index import (
     LAYER2_FILTER_FIELDS,
@@ -394,6 +398,65 @@ def _resolve_target(
     )
 
 
+def _resolve_amend_lineage(
+    base_dir: Path,
+    ref: str,
+    parsed: dict,
+    tombstoned_lineages: frozenset[str],
+    tombstoned_events: frozenset[str],
+) -> str:
+    """note's amendment `lineage` argument → the lineage ULID (the dedicated
+    resolver; not shared with verify/recheck — the refusals are this tool's
+    own codes).
+
+    The ref may be the lineage ULID, a claim version ULID, any other event
+    ULID of the lineage, or a unique lineage-id prefix (the history/explain
+    idiom). NO displayed version is required: a fully-refuted lineage stays
+    amendable. The tombstone ledger is consulted BEFORE the unknown-id
+    refusal, keyed on the INPUT id (history.py's precedent): a collected
+    ULID gets the new-lineage remedy, never "unknown".
+    """
+    lineages = {pe.record.lineage for pe in parsed.values()}
+    if ref in lineages:
+        return ref
+    parsed_event = parsed.get(ref)
+    if parsed_event is not None:
+        return parsed_event.record.lineage
+    matches = sorted(lineage for lineage in lineages if lineage.startswith(ref) and ref)
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        raise WriteError(
+            Diag(
+                "error",
+                E_MCP_AMEND_UNKNOWN,
+                f"{ref!r} is an ambiguous prefix of several lineage ids:"
+                f" {', '.join(matches)} — pass one in full",
+            )
+        )
+    if ref in tombstoned_lineages or ref in tombstoned_events:
+        raise WriteError(
+            Diag(
+                "error",
+                E_TOMBSTONED,
+                f"{ref} appears in deleted.toml — the lineage was collected by `masora gc`"
+                " and its ULIDs can never return (FORMAT.md §7.10); record the correction"
+                " as a NEW lineage (a fresh note without lineage, a new ULID), never as"
+                " an extension of the collected lineage",
+            )
+        )
+    raise WriteError(
+        Diag(
+            "error",
+            E_MCP_AMEND_UNKNOWN,
+            f"note: {ref!r} resolves to no lineage, claim version or event id in this base"
+            f" ({base_dir}) — pass the lineage ULID (a claim whose id equals its lineage),"
+            " any event ULID of the lineage, or a unique prefix; masora check lists every"
+            " lineage",
+        )
+    )
+
+
 def _tool_note(args: dict) -> str:
     _refuse_human_source(args)
     statement = _req_str(args, "statement")
@@ -401,7 +464,24 @@ def _tool_note(args: dict) -> str:
     repo_root = Path(_req_str(args, "repo_root"))
     base_dir = resolve_base(repo_root, _opt_str(args, "base"))
     head = _require_head(repo_root, "recorded_at")
-    claim_class = _opt_enum(args, "class", schema.CLAIM_CLASS_VALUES, "semantic")
+    lineage_arg = _opt_str(args, "lineage")
+    reason = _opt_str(args, "reason")
+    if reason is not None and lineage_arg is None:
+        raise WriteError(
+            Diag(
+                "error",
+                E_MCP_ARGS,
+                "argument 'reason' requires 'lineage' — a reason records why a new claim"
+                " VERSION exists (v2+); a founder note takes none",
+            )
+        )
+    # An amendment's omitted class is INHERITED from the source version (D2)
+    # — the "semantic" default is a founder-mode concept. The class argument
+    # validates against the schema enum, but an INHERITED class may be
+    # `decision` (D3) without ever being passed here.
+    claim_class = None
+    if lineage_arg is None or args.get("class") is not None:
+        claim_class = _opt_enum(args, "class", schema.CLAIM_CLASS_VALUES, "semantic")
     source = _opt_enum(args, "source", schema.WRITABLE_SOURCE_VALUES, "llm")
     name = _opt_str(args, "name")
     cost_tokens = _opt_int(args, "cost_tokens")
@@ -428,6 +508,75 @@ def _tool_note(args: dict) -> str:
         for key in ("origin", "entry_kind", "task_id", "revision", "error_class", "reprocase")
     }
     layer2_args = {k: v for k, v in layer2_args.items() if v is not None}
+
+    # Amendment mode (the `lineage` parameter): the note becomes a NEW VERSION
+    # of the resolved lineage instead of founding one. Refusal order (D4):
+    # resolve lineage → alias → founder-absent → tombstone → inheritance →
+    # anchors — resolution happens BEFORE the anchor pass, so an unknown
+    # lineage never spends a graph spawn.
+    amending = lineage_arg is not None
+    shared = None
+    envelope = None
+    source_id = None
+    src: dict = {}
+    if amending:
+        # ONE shared full-base pass serves the resolution, the refusal order
+        # and the write's pre-check (M3).
+        shared = checked(base_dir)
+        envs = envelopes(base_dir, shared)
+        parsed = records(base_dir)
+        lineage = _resolve_amend_lineage(
+            base_dir,
+            lineage_arg,
+            parsed,
+            shared.tombstoned_lineages,
+            shared.tombstoned_events,
+        )
+        envelope = envs.get(lineage)
+        if envelope is not None and envelope["alias_of"]:
+            raise WriteError(
+                Diag(
+                    "error",
+                    E_MCP_ALIASED,
+                    f"lineage {lineage} is aliased: an active same-as points it at"
+                    f" {envelope['alias_of']} — a duplicate pointer holds no version of"
+                    " its own to amend; amend the canonical lineage"
+                    f" {envelope['alias_of']} instead (or refute the same-as event)",
+                )
+            )
+        if not any(
+            record.record.kind == "claim" and record.record.id == lineage
+            for record in parsed.values()
+        ):
+            raise WriteError(
+                Diag(
+                    "error",
+                    E_MCP_AMEND_UNKNOWN,
+                    f"lineage {lineage} has no founder claim in this base (the founder"
+                    " claim is absent) — a lineage without its v1 cannot be amended"
+                    " (FORMAT.md §4: v1 means id == lineage)",
+                )
+            )
+        # The tombstone refusal lives entirely in `_resolve_amend_lineage`
+        # (ledger consulted BEFORE the unknown-id refusal, keyed on the
+        # input id): a tombstoned ULID cannot also be a live lineage, and a
+        # base holding a tombstoned lineage's files already fails the shared
+        # pass above.
+        if envelope is None:
+            raise WriteError(
+                Diag(
+                    "error",
+                    E_MCP_AMEND_UNKNOWN,
+                    f"lineage {lineage} resolves to no fold envelope in this base",
+                )
+            )
+        # displayed None is reachable here only fully-refuted (the alias and
+        # founder refusals fired above): inherit from the newest ELIGIBLE
+        # version by ULID — with the founder present every version of the
+        # lineage is eligible, so the max version id is it.
+        source_id = envelope["displayed"] or max(state["id"] for state in envelope["versions"])
+        src_rel = parsed[source_id].record.path
+        src = load_frontmatter((base_dir / src_rel).read_text(encoding="utf-8"), src_rel)
 
     graph_commit = None
     anchor_failures: list[Diag] = []
@@ -465,17 +614,9 @@ def _tool_note(args: dict) -> str:
     # pre-emptive arg refusal here would re-serialise the one-round-trip cost
     # this surface exists to avoid. The one case the schema pass cannot see:
     # a proof_query passed with a non-structural class is dropped by the event
-    # builder above, so it is refused here, in the schema's own wording.
+    # builder above, so it is refused below, in the schema's own wording
+    # (after the amendment inheritance fixed the effective class).
     failures = list(anchor_failures)
-    if claim_class != "structural" and proof_query is not None:
-        failures.append(
-            Diag(
-                "error",
-                E_PROOFQUERY,
-                "proof_query must be null or omitted unless class: structural"
-                f" (got class: {claim_class!r})",
-            )
-        )
 
     uid = new_ulid()
     data: dict = {
@@ -523,6 +664,59 @@ def _tool_note(args: dict) -> str:
             data["layer"] = 2
             data["format_version"] = schema.LAYER2_FORMAT_VERSION
 
+    if amending:
+        # D2, uniform rule: caller restatement wins per field (verbatim
+        # replacement), caller omission → inherited from the source version.
+        # The inheritance IS the layer-2/decision coupling guard — the schema
+        # validates per-file only, so it must actually happen here.
+        if claim_class is None:
+            data["class"] = src.get("class")
+        # the layer-2 block is inherited all-or-nothing; a PARTIAL restatement
+        # (some block fields, no full five) is refused by the dry schema pass
+        # (E-LAYER2-SCHEMA) — a half-marked version never lands
+        if not layer2_args and src.get("layer") == 2:
+            for key in (
+                "layer",
+                "origin",
+                "entry_kind",
+                "task_id",
+                "revision",
+                "error_class",
+                "reprocase",
+            ):
+                if key in src:
+                    data[key] = src[key]
+        if (
+            not evidence
+            and (src.get("layer") == 2 or src.get("class") == "decision")
+            and src.get("evidence")
+        ):
+            data["evidence"] = list(src["evidence"])
+        if not questions and src.get("questions"):
+            data["questions"] = list(src["questions"])
+        if not keywords and src.get("keywords"):
+            data["keywords"] = list(src["keywords"])
+        # D3: the version bump follows the EFFECTIVE content — layer-2 or an
+        # inherited `decision` class — never the caller's restatement alone.
+        if data.get("layer") == 2 or data["class"] == "decision":
+            data["format_version"] = schema.LAYER2_FORMAT_VERSION
+        # proof_query is NEVER inherited: a structural amendment requires a
+        # fresh one (its absence surfaces as E-PROOFQUERY in the dry pass)
+        if data["class"] == "structural" and "proof_query" not in data:
+            data["proof_query"] = proof_query
+        data["lineage"] = lineage
+        data["reason"] = reason
+
+    if data["class"] != "structural" and proof_query is not None:
+        failures.append(
+            Diag(
+                "error",
+                E_PROOFQUERY,
+                "proof_query must be null or omitted unless class: structural"
+                f" (got class: {data['class']!r})",
+            )
+        )
+
     # M3: ONE shared full-base pass — the pre-check the write reuses; the
     # post-check validates the touched lineage + the global invariants.
     # Before it, ONE dry schema pass collects every bad field and reports it
@@ -542,11 +736,38 @@ def _tool_note(args: dict) -> str:
     if failures:
         raise WriteError(*failures)
 
-    shared = checked(base_dir)
+    if shared is None:
+        shared = checked(base_dir)
 
     rel, warnings = write_and_check(base_dir, data, shared=shared)
-    lines = [f"wrote {rel}", f"id {uid}", f"lineage {uid}", f"anchors {len(anchors)}"]
+    # D5: both modes report the same line order; amendment inserts the
+    # version/supersedes lines after the lineage and appends its notes.
+    lines = [f"wrote {rel}", f"id {uid}", f"lineage {data['lineage']}"]
+    if amending:
+        lines.append(f"version {len(envelope['versions']) + 1} of lineage {lineage}")
+        lines.append(f"supersedes {source_id}")
+    lines.append(f"anchors {len(anchors)}")
     lines.extend(f"warning {diag.render()}" for diag in warnings)
+    if amending:
+        lines.append("note unverified until re-verified (verify the new version)")
+        if unanchored:
+            # D7: the loss is one-way — a later version may re-anchor, this
+            # one can never regain drift detection
+            lines.append(
+                "note unanchored amendment: drift detection is lost one-way — this version"
+                " has no anchors to go stale (a later version may re-anchor)"
+            )
+        # the index is never auto-built here (the hook owns freshness) — the
+        # staleness is stated, explain/history read the fresh fold
+        lines.append(
+            Diag(
+                "warning",
+                W_IDX_STALE,
+                "a note was written after the build moment (filesystem freshness) — the"
+                " SessionStart hook owns index rebuilds; restart the session to rebuild;"
+                " explain/history read the fresh fold, never the index",
+            ).render()
+        )
     return "\n".join(lines)
 
 
@@ -771,7 +992,8 @@ def _fresh_anchor_evidence(
                     "error",
                     E_MCP_DRIFT,
                     f"anchor {anchor.identity} no longer matches the graph — write a new"
-                    " claim version instead (MASORA_DESIGN.md §6.3)",
+                    f" claim version instead: note with lineage: {claim.record.lineage}"
+                    " (MASORA_DESIGN.md §6.3)",
                 )
             )
         if current != anchor.fingerprint:
@@ -780,7 +1002,8 @@ def _fresh_anchor_evidence(
                     "error",
                     E_MCP_DRIFT,
                     f"anchor {anchor.identity} fingerprint changed since the claim was"
-                    " written — write a new claim version instead (MASORA_DESIGN.md §6.3)",
+                    f" written — write a new claim version instead: note with lineage:"
+                    f" {claim.record.lineage} (MASORA_DESIGN.md §6.3)",
                 )
             )
         snapshots[anchor.identity] = snapshot
@@ -1351,7 +1574,11 @@ TOOLS = [
     {
         "name": "note",
         "description": (
-            "Create a lineage: write a v1 claim event (FORMAT.md §5.1). Code anchors are resolved"
+            "Create a lineage: write a v1 claim event (FORMAT.md §5.1). With the optional"
+            " `lineage` the note AMENDS instead: it writes a NEW claim VERSION of the resolved"
+            " lineage (id != lineage, reason mandatory, born unverified) — omitted fields are"
+            " inherited from the displayed version, restated fields replace them verbatim."
+            " Code anchors are resolved"
             " via the cppgraph provider and fingerprinted + snapshotted at write time; refuses a"
             " graph behind HEAD (E-MCP-GRAPH), ambiguous or unknown anchor refs (E-MCP-ANCHOR,"
             " nothing written)."
@@ -1366,6 +1593,23 @@ TOOLS = [
                 "summary": _str(
                     description="the injected one-liner: <= 120 characters, this is what cppgraph"
                     " surfaces"
+                ),
+                "lineage": _str(
+                    description="amendment mode: write a NEW claim VERSION of this lineage instead"
+                    " of founding one — the lineage ULID, a claim version ULID, any event ULID of"
+                    " the lineage, or a unique lineage-id prefix. The new version inherits class,"
+                    " the layer-2 block, evidence (layer-2/decision source), questions and"
+                    " keywords from the displayed version (or the newest version when none"
+                    " displays) unless you restate them (restatement wins per field); reason"
+                    " becomes mandatory; the version is born unverified —"
+                    " verify it right after. A structural amendment needs a FRESH proof_query"
+                    " (never inherited). Refusals: E-MCP-AMEND-UNKNOWN (unknown/ambiguous id,"
+                    " absent founder), E-MCP-ALIASED (an active same-as alias — amend the"
+                    " canonical lineage), E-TOMBSTONED (a collected ULID — write a new lineage)"
+                ),
+                "reason": _str(
+                    description="mandatory with lineage: why this new claim version exists"
+                    " (FORMAT.md §4 — v2+ claims carry a reason); refused without lineage"
                 ),
                 "questions": {
                     "type": "array",

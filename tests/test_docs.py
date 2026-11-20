@@ -396,3 +396,13 @@ def test_spec_console_scripts_match_pyproject() -> None:
     assert claimed == scripts, (
         f"SPEC.md console-script claim {sorted(claimed)} != pyproject [project.scripts] {sorted(scripts)}"
     )
+
+
+def test_amendment_diagnostic_codes_are_exported_and_documented() -> None:
+    """Phase 9 W1: the note-amendment refusal codes exist on BOTH sides of
+    the two-way sync (masora/diagnostics.py ↔ docs/TROUBLESHOOTING.md)."""
+    assert diagnostics.E_MCP_AMEND_UNKNOWN == "E-MCP-AMEND-UNKNOWN"
+    assert diagnostics.E_MCP_ALIASED == "E-MCP-ALIASED"
+    documented = _documented_codes()
+    assert "E-MCP-AMEND-UNKNOWN" in documented
+    assert "E-MCP-ALIASED" in documented

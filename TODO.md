@@ -173,6 +173,48 @@ open questions recorded in its §6).
 (The merge-base-relative deletion-detection bug ticket that lived here is
 absorbed into Phase 3.)
 
+### Phase 9: rollout feedback — mutating the existing (two session reports, 2026-11-20)
+
+Rationale: two independent rollout sessions (consistency-points, masora-mdb
+audit) converge on the same two friction clusters — MUTATING existing
+knowledge (amend, re-anchor, rewording: the 8-notes + 7-gc + tombstones
+dance) and environment sync (PATH, stale main, stale FTS index). The
+recall → write → audit loop itself is validated by both (the base corrected
+the agent at audit; the fail-closed refusals credited every time).
+
+- [ ] W1 — `note` gains a `lineage` parameter → a new claim VERSION of that
+  lineage (v2+, `id != lineage`, mandatory `reason` — the FORMAT already
+  supports it, FORMAT.md §5.1; only the MCP surface was missing). Honors the
+  E-MCP-DRIFT promise ("write a new claim version instead"); subsumes
+  re-anchor (a v2 carries fresh anchors), rewording past the normative
+  linter, keywords backfill. A new version resets the claim to `unverified`
+  (re-verify is the existing trust path). Docs answer the "some lineages
+  have 2 versions — how?" question (AGENT_INSTRUCTIONS + skill).
+- [ ] W2 — environment sync: clone auto-alignment (`fetch` + `ff-only`
+  before ANY gc/sync mutation; refuse with a diagnostic naming the remedy
+  when ff is impossible — today the E-TOMBSTONED deadlock on a stale main
+  needed manual git surgery); E-MCP-GRAPH split into distinct codes
+  (provider binary absent vs graph behind HEAD vs store absent — one code,
+  two causes, two remedies today); index rebuild or explicit suggestion
+  after sync (the FTS orphan: "no results" for an existing claim, the
+  SessionStart hook misses intra-session changes).
+- [ ] W3 — duplicate candidates at write: before a note commits, a pre-write
+  sweep surfaces near-matching lineages in the did-you-mean style of
+  resolve_anchors ("this statement may overlap lineage 01M3Z9K8…"). The
+  most costly mismatch reported: search-before-write missed an existing
+  claim written in different vocabulary.
+- [ ] W4 — ergonomics sweep: `list_stale` filterable (by status, by zone) +
+  a full CLI variant (the MCP list truncates); normative-warning scoping
+  (own lineages / filter mode — today W-CLAIM-NORMATIVE on others' claims
+  trains agents to ignore warnings, including W-GC-ACTIVE) + quote
+  awareness (a "should" inside a verbatim quote must not fire); the
+  E-TOMBSTONED course names its remedy.
+
+Out of scope (deferred 2026-11-20, owner): statement line-pointer drift
+warnings at recheck (heuristic statement parsing, fragile; guided recheck
+covers the main case); atomic multi-claim note (transport comfort only,
+one report of two; must not blur the one-claim-one-fact rule).
+
 ## Phases archive
 
 ### Phase 1: v0 core

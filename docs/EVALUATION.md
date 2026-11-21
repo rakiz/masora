@@ -154,3 +154,44 @@ narrated away.
   recorded claim prevents a KNOWN wrong turn; a task nobody ever got wrong
   cannot show the effect. The measurement is of prevention, not of general
   competence.
+
+## Amendment 2026-11-21 (recorded before the rc1 re-run; the 2026-10-03/04
+batches were already void)
+
+**The harness moves from the `claude` CLI to `opencode`.** The reason is
+deployment reality: the coding-agent usage this evaluation must model is
+opencode sessions (the October runs' harness is no longer the deployed
+agent; its OAuth expiry merely surfaced the drift). Everything else in the
+protocol stands — same 20-task corpus, same bindings (57 claim ULIDs), same
+seeded order (seed 20261003), same rubric (§4), same verdict rule (§6).
+The re-specified pieces:
+
+- **Runner**: `opencode run --format json -m ai-gateway-misc/fw-glm-5.3-flash
+  --variant high` — the agent's answer is the deployment's daily model;
+  fresh session per run (no `-s`/`--continue`); transcripts are the captured
+  JSONL event streams.
+- **Accounting** (§4b/c/d): tool calls = `tool_use` events; tokens =
+  `step_finish` events' `tokens` block (input/output/reasoning/cache) +
+  `cost`; injected tokens = the rendered `masora:` lines inside cppgraph
+  tool outputs (`tool_use` events' output fields).
+- **WITH condition** = the real opencode deployment: the masora SKILL (the
+  instruction channel), the masora MCP server, and the cppgraph MCP with
+  `CPPGRAPH_MASORA=1` (the injection channel, verified firing end to end).
+  The claude-native SessionStart/UserPromptSubmit hooks DO NOT exist on
+  opencode — no prompt-hook channel; the skill + MCP + injection are the
+  whole WITH mechanism.
+- **Condition isolation**: two `XDG_CONFIG_HOME` sandboxes copied from the
+  deployment's `~/.config/opencode` — WITH keeps the masora skill + the
+  masora MCP + the injection env; WITHOUT drops the masora skill and MCP
+  entry and carries no injection env. `auth` and session data stay shared
+  (the same identity, model gateway and project config for both).
+- **Base integrity (owner ruling)**: the WITH condition's masora MCP runs
+  against a THROWAWAY clone of the base (`MASORA_HOME` → `eval-rc1-home`),
+  so an agent's write tools can never touch the real base; the real base is
+  sealed by a before/after snapshot (HEAD + porcelain hash + event count).
+- **Checkout under test**: the workstation's mongo clone updated to
+  `origin/master` (`ea1cabaac31`, 2026-11-20), the cppgraph store
+  re-indexed in place (341 TU, 0 errors), the masora index rebuilt
+  (schema 9). W-CTX-DEGRADED persists on part of the lineages (the known
+  probe-budget limit) — recorded, not fixed: the protocol runs on the
+  deployment as it ships.

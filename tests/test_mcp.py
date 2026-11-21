@@ -11,6 +11,7 @@ import sys
 from datetime import UTC, datetime
 from itertools import pairwise
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from helpers import (
@@ -652,7 +653,7 @@ def test_note_behind_head_graph_refuses_and_writes_nothing(server, code_repo, ba
     server.ready()
     text, is_error = server.tool("note", note_args(repo, base))
     assert is_error is True
-    assert "E-MCP-GRAPH" in text and "re-index" in text
+    assert "E-GRAPH-STALE" in text and "re-index" in text
     # the remedy names the OWNER (the session owner — the SessionStart hook
     # rebuilds masora's indexes, never the cppgraph store) and the
     # session-reload step; the agent must not rerun the re-index itself
@@ -675,10 +676,10 @@ def test_note_without_graph_refuses_anchors_but_writes_unanchored(server, tmp_pa
     server.ready()
     text, is_error = server.tool("note", note_args(repo, base))
     assert is_error is True
-    assert "E-MCP-GRAPH" in text and "re-index" in text
-    assert "the session owner owns the cppgraph re-index" in text
-    assert "SessionStart" not in text
-    assert "/mcp reload" in text
+    assert "E-GRAPH-ABSENT" in text and "re-index" in text
+    # the synthesized store-absent sentence is present (no registry reason
+    # exists for a missing store)
+    assert "no graph to resolve against" in text
     anchored_path = list(base.rglob("*.md"))
     assert anchored_path == []
     text, is_error = server.tool(
@@ -1375,7 +1376,9 @@ def test_search_surfaces_staleness_without_rebuilding(server, code_repo, base):
     )
     assert is_error is False
     assert "W-IDX-STALE" in text.splitlines()[0]
-    assert "the SessionStart hook owns index rebuilds" in text.splitlines()[0]
+    assert "run masora index <base-dir> to rebuild now" in text.splitlines()[0]
+    # the owner line names BOTH owners (the hook and the source-side rebuild)
+    assert "the SessionStart hook and masora sync/gc own index rebuilds" in text.splitlines()[0]
     assert db.stat().st_mtime_ns == before
 
 
@@ -2429,7 +2432,7 @@ def test_replay_proof_unavailable_registry_takes_the_two_step_branch():
     refusal, so the verify proceeds with the 'proof not replayed' line. A
     server-level drill is impossible by construction — an unanchored
     structural claim is schema-rejected (E-ANCHOR), and an anchored one needs
-    the graph for fingerprints first (E-MCP-GRAPH)."""
+    the graph for fingerprints first (E-GRAPH-ABSENT here, no store)."""
     from masora import cppgraph
     from masora.mcp import _replay_proof
 
@@ -2649,7 +2652,7 @@ def test_recheck_unavailable_provider_both_verdicts_take_the_two_step(
     never a refusal — same rule as verify. Server-level drilling is
     impossible by construction (an unanchored structural claim is
     schema-rejected, and an anchored one needs the graph for fingerprints
-    first, E-MCP-GRAPH), so the tool function is invoked in-process over a
+    first, E-GRAPH-ABSENT), so the tool function is invoked in-process over a
     stub registry whose fingerprints still serve the claim's anchors while
     the replay itself reports `unavailable` (the found-but-stale store
     case)."""
@@ -3458,4 +3461,49 @@ def test_amendment_unknown_lineage_refuses_before_the_anchor_pass(server, code_r
     assert is_error is True
     assert "E-MCP-AMEND-UNKNOWN" in text
     assert "E-MCP-ANCHOR" not in text
-    assert "E-MCP-GRAPH" not in text
+    assert "E-GRAPH-STALE" not in text
+    assert "E-GRAPH-PROVIDER" not in text
+    assert "E-GRAPH-ABSENT" not in text
+
+
+def test_note_broken_provider_refuses_with_e_graph_provider(server, code_repo, base, stub_bin):
+    """E-GRAPH-PROVIDER: a broken spawn (non-zero exit) with a store present —
+    the write gate re-index remedy, not a retry-first one (a broken binary is
+    not transient)."""
+    repo, _head = code_repo
+    install_stub_cppgraph(stub_bin, fingerprint_doc(repo, SHA, {}, []), mode="exit")
+    server.ready()
+    text, is_error = server.tool("note", note_args(repo, base))
+    assert is_error is True
+    assert "E-GRAPH-PROVIDER" in text
+    assert "the session owner owns the cppgraph re-index" in text
+    assert not list(base.rglob("*.md"))
+
+
+def test_midverify_spawn_break_refuses_retry_first(server, code_repo, base, stub_bin):
+    """The spawn broke between the registry probe and the per-identity
+    fingerprint (mid-verify): E-GRAPH-PROVIDER with the RETRY-FIRST remedy —
+    the retry costs one spawn, the re-index a full build."""
+    from masora import cppgraph
+    from masora.mcp import _fresh_anchor_evidence
+    from masora.write import WriteError
+
+    repo, _head = code_repo
+    server.ready()
+
+    def boom(kind, identity):
+        raise cppgraph.ProviderUnavailable("cppgraph find timed out")
+
+    registry = cppgraph.CppgraphRegistry(
+        boom, boom, db=repo / ".cppgraph" / "x.graph.db", graph_commit=SHA, reason=None, code=None
+    )
+    claim = SimpleNamespace(
+        anchors=[SimpleNamespace(identity=SYM_A)],
+        record=SimpleNamespace(claim_class="semantic", lineage=ULID_L1),
+    )
+    with pytest.raises(WriteError) as excinfo:
+        _fresh_anchor_evidence(registry, claim)
+    text = excinfo.value.diags[0].render()
+    assert "E-GRAPH-PROVIDER" in text
+    assert "retry the call first" in text
+    assert "verify/recheck refuse to guess" in text

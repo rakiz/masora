@@ -3,9 +3,9 @@
 Two hooks share the install machinery and the silent-failure discipline:
 
 - **SessionStart** (`session_start`): freshness automation for AUDIT.md's
-  operational risk 1 ("silent recall decay") — background fetch + ff-only
-  merge of each configured base clone, rebuild of stale indexes within a
-  hard wall-clock budget, at most TWO lines of output (the stale summary
+  operational risk 1 ("silent recall decay") — background fetch + ref
+  fast-forward of each configured base clone, rebuild of stale indexes within
+  a hard wall-clock budget, at most TWO lines of output (the stale summary
   plus the standing usage rule).
 - **UserPromptSubmit** (`user_prompt_submit`, Phase 2's primary recall
   channel — the pre-registered evaluation showed the other channels barely
@@ -15,7 +15,7 @@ Two hooks share the install machinery and the silent-failure discipline:
   dedup state (the last injected hint's hash, keyed by session_id); the
   hint goes out on the session's first prompt and again only when its
   content changes. A missing or stale index is a SILENT SKIP —
-  the SessionStart hook owns rebuilds.
+  rebuilds live elsewhere (the SessionStart hook, and masora sync/gc).
 
 At agent session start, the SessionStart hook — IN THE BACKGROUND, with
 SILENT FAILURE (every exception swallowed, exit 0 always, never blocking the
@@ -27,9 +27,12 @@ noticing. At agent session start, the hook — IN THE BACKGROUND, with SILENT
 FAILURE (every exception swallowed, exit 0 always, never blocking the
 session):
 
-1. fast-forwards each configured base clone's local `main` from `origin`
-   (fetch + `merge --ff-only` — NEVER force, NEVER rebase; a diverged clone
-   is skipped silently, reporting it is `masora doctor`'s job),
+1. fast-forwards each configured base clone's local `main` ref to `origin`
+   (fetch, then sync's `_align_main`: a fast-forward decomposed into
+   update-ref + read-tree + a worktree-tolerant path-scoped checkout — NEVER
+   force, NEVER merge, NEVER rebase; a diverged clone raises
+   `E-MAIN-DIVERGED` and is skipped silently; staged or in-progress states
+   are skipped too),
 2. rebuilds the indexes whose four-axis staleness says stale, bounded by a
    hard wall-clock budget (the caps below),
 3. prints at most TWO lines — the stale-lineage summary (count + the worst
@@ -63,8 +66,10 @@ from urllib.parse import quote
 from . import config, index
 from .sync import (
     FETCH_TIMEOUT_S,
-    MAIN_BRANCH,
     REMOTE,
+    AlignAborted,
+    SyncError,
+    _align_main,
     git_env,
     run_git,
 )
@@ -332,21 +337,22 @@ def _configured_bases() -> list[Path]:
 
 
 def _fast_forward(base_dir: Path) -> None:
-    """fetch + `merge --ff-only` — never force, never rebase. Any failure
-    (network, divergence, dirty tree) raises and the caller skips the base
-    silently; `masora doctor` is the surface that reports clone health."""
+    """fetch, then sync's `_align_main` (quiet, on the hook's deadline): the
+    clone's main ref fast-forwards to `origin/main` and the worktree follows
+    on every path the alignment can move safely — never force, never merge,
+    never rebase. ANY failure (network, divergence `E-MAIN-DIVERGED`, staged
+    or in-progress work, the alignment deadline) is swallowed and the caller
+    skips the base silently."""
     run_git(
         ["git", "-C", str(base_dir), "fetch", REMOTE, "--prune"],
         capture_output=True,
         timeout=FETCH_TIMEOUT_S,
         env=git_env(),
     )
-    run_git(
-        ["git", "-C", str(base_dir), "merge", "--ff-only", f"{REMOTE}/{MAIN_BRANCH}"],
-        capture_output=True,
-        timeout=HOOK_GIT_TIMEOUT_S,
-        env=git_env(),
-    )
+    try:
+        _align_main(base_dir, quiet=True, deadline=time.monotonic() + HOOK_GIT_TIMEOUT_S)
+    except (AlignAborted, SyncError):
+        pass  # the hook's silent-failure discipline: the base is skipped
 
 
 def _index_jobs(base_dir: Path) -> list[tuple[Path, Path]]:
@@ -440,7 +446,8 @@ def user_prompt_submit(
     Resolves the base from the prompt's cwd (the `auto_base` resolution —
     mappings on origin, then `default_base`; nothing matched = silent skip),
     opens the EXISTING index (missing or stale = silent skip — the index is
-    never built here, the SessionStart hook owns rebuilds), searches the
+    never built here; rebuilds live in the SessionStart hook and masora
+    sync/gc), searches the
     content/questions/keywords union with the safe expression builder and
     renders at most `PROMPT_MAX_CLAIMS` lines — one per lineage, statuses
     per the §6 trust matrix, a refuted lineage as the `masora NOT:` form —

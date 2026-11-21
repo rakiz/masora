@@ -27,7 +27,7 @@ from dataclasses import dataclass
 
 from .checker import CheckResult, StructuralClaim, diag_sort_key
 from .cppgraph import CppgraphRegistry, ReplayResult
-from .diagnostics import W_REPLAY, W_REPLAY_MISMATCH, Diag
+from .diagnostics import E_GRAPH_ABSENT, W_REPLAY, W_REPLAY_MISMATCH, Diag
 
 EVALUATED = ("match", "mismatch", "not_found")
 
@@ -59,6 +59,15 @@ def replay_structural_claims(registry: CppgraphRegistry, result: CheckResult) ->
         if audited is None:
             continue
         if not registry.available:
+            if registry.code == E_GRAPH_ABSENT:
+                # no store: the registry's reason is deliberately empty —
+                # name the absence, not a broken provider
+                detail = (
+                    "no cppgraph graph store found under the checkout — the"
+                    " replay has no graph to evaluate against (re-index with cppgraph)"
+                )
+            else:
+                detail = registry.reason or "the graph provider is unavailable for replay"
             outcomes.append(
                 ClaimReplay(
                     lineage=audited.lineage,
@@ -66,7 +75,7 @@ def replay_structural_claims(registry: CppgraphRegistry, result: CheckResult) ->
                     path=audited.path,
                     tool=audited.proof_query["tool"],
                     outcome="unavailable",
-                    detail=registry.reason or "the graph provider is unavailable for replay",
+                    detail=detail,
                 )
             )
             continue

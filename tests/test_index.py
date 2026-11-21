@@ -1495,3 +1495,16 @@ def test_building_temp_name_is_unique_per_build(base, repo, home, monkeypatch):
     assert first.exit_code() == 0 and second.exit_code() == 0
     assert len(names) == 2 and names[0] != names[1]
     assert not list(home.rglob("*.building"))
+
+
+def test_code_graph_absent_store_is_silent_on_the_index_surface(base, home, tmp_path):
+    """E-GRAPH-ABSENT (no store under <repo>/.cppgraph) is SILENT on the
+    index surface — even with code anchors present, no W-IDX-GRAPH fires
+    (the write gate is the only loud consumer)."""
+    repo, _head = cpp_repo(tmp_path)  # a checkout with NO .cppgraph store
+    snap = anchor()  # a well-shaped code anchor; the store is missing anyway
+    write_event(base, CLAIM_REL, make_claim(ULID_L1, anchors=[snap]))
+    result = build_index(base, repo)
+    assert result.errors == []
+    assert result.warnings == []
+    assert db_rows(result.db_path, "SELECT resolution FROM lineages") == [("unknown",)]

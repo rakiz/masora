@@ -10,6 +10,56 @@
 
 ### Added
 
+- **Environment sync (clone alignment, graph-refusal split, index rebuild at
+  the source)** — the second rollout-friction cluster:
+  - **Clone auto-alignment**: `masora sync` and `masora gc` align the local
+    `main` to `origin/main` after their fetch, before any mutation — a pure
+    fast-forward decomposed into ref advance (`update-ref`) + index
+    (`read-tree`) + a PATH-SCOPED worktree checkout that never touches
+    locally modified/staged paths, locally collected paths, or locally
+    deleted files (git's own worktree update refuses on dirty paths and
+    silently clobbers deletions — replaced by masora's stricter,
+    path-scoped safety; `merge --ff-only` survives only as the fast path
+    for a provably clean tree). AHEAD (unpublished local commits) → note +
+    continue everywhere; DIVERGED → warning + skip for sync (the mutation
+    proceeds), ERROR `E-MAIN-DIVERGED` for gc (its tombstone/ledger writes
+    must not run against a wrong ledger), with remedies that never name
+    `masora reset --from-origin` as automatic; staged-dirty or in-progress
+    merge/rebase state → skipped, index untouched; offline → skipped. The
+    SessionStart hook delegates to the same helper (quiet, deadline) — it
+    no longer silently no-ops on a dirty worktree.
+  - **The merged-tree fix (the actual deadlock killer)**: a locally
+    gc-collected lineage is dropped from sync's published tree on BOTH
+    sides (local copy gate + origin-side unlink), LINEAGE-aware
+    (`[[deleted]]` rows drop every event file of the lineage), and
+    merge-base-independent — the gc→sync E-TOMBSTONED deadlock that needed
+    manual git surgery is gone; dropped pending events are NAMED in a
+    warning, never silently narrowed.
+  - **Pending baseline**: `has_pending`/`removed`/the additions message
+    derive from `pairs_local - pairs_origin` post-fetch — already-published
+    tombstones no longer read as pending work after an alignment.
+  - **Graph refusals split**: `E-MCP-GRAPH` is retired for three codes
+    with distinct remedies — `E-GRAPH-PROVIDER` (binary/spawn failures;
+    retry-first at the mid-verify break, re-index at the write gate),
+    `E-GRAPH-STALE` (graph behind HEAD or currency unverifiable, cause
+    named), `E-GRAPH-ABSENT` (no store: loud only at the anchored-write
+    gate with the unanchored escape hatch, silent on the index/facts/
+    staleness surfaces per the §5.2 ruling).
+  - **Index rebuild at the mutation source**: after a successful sync
+    publish (both paths) and gc collect, every index of the base whose
+    staleness predicate fires is rebuilt (own discovery scan over the
+    index directory, 20 s per-invocation budget checked BEFORE each build,
+    best-effort — failures print a `masora index` hint and never change
+    exit codes); the no-op paths (drop, compact, no-alignment sync) are
+    pinned as non-rebuilding; `W-IDX-STALE` messages lead with the
+    actionable `run masora index <base-dir>` and name both rebuild owners.
+  - (`masora/sync.py`, `masora/gc.py`, `masora/hook.py`,
+    `masora/hooks/user_prompt_submit.py`, `masora/cppgraph.py`,
+    `masora/mcp.py`, `masora/index.py`, `masora/diagnostics.py`,
+    `masora/compact.py`, `masora/replay.py`, `masora/cli.py`,
+    docs/TROUBLESHOOTING.md, docs/ARCHITECTURE.md, MASORA_DESIGN.md §12,
+    tests/.)
+
 - **The `note` amendment mode (a new claim version of an existing lineage)** —
   an optional `lineage` parameter turns the note into a v2+ claim file in the
   lineage's existing directory instead of founding a new lineage: the

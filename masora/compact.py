@@ -14,8 +14,13 @@ and the restored counterfactual — and any diverging lineage refuses the whole
 run fail-closed (`E-COMPACT-DIVERGE`).
 Dropped events known to the shared repo (present on `origin/main` or the sync
 merge-base) are tombstoned per-event in the `[[deleted_events]]` table of
-`deleted.toml`; unpublished events are dropped silently. `--rehome` moves the
-surviving files of every lineage into its canonical single home
+`deleted.toml`; unpublished events are dropped silently. Compact itself never
+fetches nor aligns the clone: the shared-repo judgments run against the last
+fetched `origin/main`, so between that fetch and the next publication there
+is a window in which origin/main may have moved — sync's alignment and the
+lineage-aware merged-tree drop (MASORA_DESIGN.md §12) close it at publication
+time, not here. `--rehome` moves the surviving files of every lineage into
+its canonical single home
 `YYYY-MM/<slug>-<lineage>` (the founder's month) and merges split month
 buckets, renaming directories only — nothing is deleted by rehoming.
 """

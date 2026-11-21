@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import time
@@ -691,3 +692,76 @@ def test_mid_spawn_binary_disappears_degrades(stub_bin, tmp_path, monkeypatch):
     # the successful identity stays cached and serveable
     monkeypatch.setenv("PATH", f"{stub_bin}{os.pathsep}{os.environ.get('PATH', '')}")
     assert registry.fingerprints("code", SYM_A) is not None
+
+
+# --- Phase 9 W2: the exhaustive cause→code table (the graph refusal split) ---
+
+
+def test_registry_cause_code_absent_store(stub_bin, tmp_path):
+    """No store under <repo>/.cppgraph → E-GRAPH-ABSENT with a deliberately
+    empty reason (the observing surfaces stay silent; the write gate
+    synthesizes the sentence)."""
+    repo, _head = make_repo(tmp_path)
+    shutil.rmtree(repo / ".cppgraph")
+    registry = cppgraph_registry(repo)
+    assert registry.available is False
+    assert registry.code == "E-GRAPH-ABSENT"
+    assert registry.reason is None
+    registry.close()
+
+
+def test_registry_cause_code_no_cppgraph_is_none(stub_bin, tmp_path):
+    """`no_cppgraph` is a DELIBERATE absence — code None, reason None."""
+    repo, _head = make_repo(tmp_path)
+    registry = cppgraph_registry(repo, no_cppgraph=True)
+    assert registry.available is False
+    assert registry.code is None
+    assert registry.reason is None
+    registry.close()
+
+
+def test_registry_cause_code_broken_spawn(stub_bin, tmp_path):
+    """A spawn that exits non-zero → E-GRAPH-PROVIDER with the stated reason."""
+    repo, head = make_repo(tmp_path)
+    install_stub_graph(stub_bin, repo, head, SYMBOLS, CALLS, mode="exit")
+    registry = cppgraph_registry(repo)
+    assert registry.available is False
+    assert registry.code == "E-GRAPH-PROVIDER"
+    assert "exited" in (registry.reason or "")
+    registry.close()
+
+
+def test_registry_cause_code_stale_graph(stub_bin, tmp_path):
+    """Behind HEAD → E-GRAPH-STALE, cause named."""
+    repo, head = make_repo(tmp_path)
+    install_stub_graph(stub_bin, repo, head, SYMBOLS, CALLS)
+    git(repo, "commit", "--allow-empty", "-m", "later")
+    registry = cppgraph_registry(repo)
+    assert registry.available is False
+    assert registry.code == "E-GRAPH-STALE"
+    assert "HEAD" in (registry.reason or "")
+    registry.close()
+
+
+def test_registry_cause_code_unverifiable_currency(stub_bin, tmp_path):
+    """A document without an indexed commit → E-GRAPH-STALE (the
+    currency-unverifiable arm of the cause table)."""
+    repo, _head = make_repo(tmp_path)
+    (repo / ".cppgraph" / f"{repo.name}.graph.db").touch()
+    install_stub_cppgraph(stub_bin, fingerprint_doc(repo, None, {}, []), mode="nocommit")
+    registry = cppgraph_registry(repo)
+    assert registry.available is False
+    assert registry.code == "E-GRAPH-STALE"
+    assert "cannot verify" in (registry.reason or "")
+    registry.close()
+
+
+def test_registry_cause_code_available_is_none(stub_bin, tmp_path):
+    """A current graph serves fingerprints — code None, reason None."""
+    repo, head = make_repo(tmp_path)
+    install_stub_graph(stub_bin, repo, head, SYMBOLS, CALLS)
+    registry = cppgraph_registry(repo)
+    assert registry.available is True
+    assert registry.code is None
+    assert registry.reason is None
+    registry.close()

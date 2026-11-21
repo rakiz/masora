@@ -11,6 +11,7 @@ import hashlib
 import os
 import re
 import sqlite3
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -21,6 +22,7 @@ from uuid import uuid4
 from . import config, fold, gitctx, resolve
 from .checker import FILENAME_RE, check_base, discover_event_files
 from .diagnostics import (
+    E_GRAPH_ABSENT,
     E_IDX_CORRUPT,
     E_IDX_NOINDEX,
     E_IDX_QUERY,
@@ -804,7 +806,11 @@ def build_index(
         fingerprints = {"file": file_provider, "code": registry.fingerprints}
         if edge_snapshots is None:
             edge_snapshots = {"code": registry.edges}
-        if registry.reason is not None and _has_code_anchors(parsed):
+        if (
+            registry.reason is not None
+            and registry.code not in (None, E_GRAPH_ABSENT)
+            and _has_code_anchors(parsed)
+        ):
             diags.append(Diag("warning", W_IDX_GRAPH, registry.reason))
     try:
         line = gitctx.asking_line(repo)
@@ -1060,6 +1066,71 @@ def _stored_meta(db: Path) -> dict[str, str]:
             conn.close()
     except sqlite3.Error:
         return {}
+
+
+# The source-side rebuild budget (W2c): a per-INVOCATION wall clock checked
+# BEFORE each db's build — never mid-build, so a started rebuild always
+# finishes (the index is disposable, a killed build would just be rebuilt).
+INDEX_REBUILD_BUDGET_S = 20.0
+
+
+def _rebuild_indexes_for_base(
+    base_dir: Path, *, budget: float = INDEX_REBUILD_BUDGET_S
+) -> list[str]:
+    """Rebuild every stale index keyed to this base — the source-side
+    freshness step sync/gc run right after their own `--yes` mutation
+    (MASORA_DESIGN.md §12; NOT drop, NOT compact, NOT the MCP writes).
+
+    Discovery is this module's OWN scan over `index_dir_for(base_dir)`
+    filtered on the stored meta's `base_path` and a LIVING `repo_path` —
+    ALL matching dbs rebuild (unlike `_reusable_index`, which stops at the
+    first). The trigger per db is `index_stale_reason` — the same four-axis
+    predicate the read surfaces warn with. The budget is per invocation and
+    checked BEFORE each db: an exhausted budget (or any per-db failure)
+    yields a best-effort one-line hint telling the human command to run —
+    the caller prints the hints and NEVER lets them move an exit code.
+    """
+    base_path = str(base_dir.resolve())
+    index_dir = index_dir_for(base_dir)
+    if not index_dir.is_dir():
+        return []
+    deadline = time.monotonic() + budget
+    hints: list[str] = []
+    for db in sorted(index_dir.glob("*.db")):
+        meta = _stored_meta(db)
+        if meta.get("base_path") != base_path:
+            continue
+        repo_path = meta.get("repo_path") or ""
+        repo = Path(repo_path)
+        if not repo_path or not repo.is_dir():
+            continue
+        if time.monotonic() >= deadline:
+            hints.append(
+                f"index rebuild budget exhausted after {budget:g}s — some indexes are still"
+                f" stale; run masora index <base-dir> --repo <path> to finish by hand"
+            )
+            break
+        try:
+            if index_stale_reason(db, base_dir, repo) is None:
+                continue
+            result = build_index(base_dir, repo)
+            if result.errors:
+                hints.append(
+                    f"index rebuild failed for {db.name}: {result.errors[0].message} —"
+                    " run masora index <base-dir> --repo <path> by hand"
+                )
+        except (IndexingError, OSError, sqlite3.Error) as exc:
+            # build_index's operational raise surface: IndexingError (repo
+            # missing, unwritable location), OSError (fs), sqlite3.Error
+            # (the tmp-db writes in _write_db are not wrapped). Its logic
+            # errors cannot escape for a base that passed this sync's/gc's
+            # own check (fold invariants are pre-validated), so no broader
+            # catch — a masora bug must stay visible, never become a hint.
+            hints.append(
+                f"index rebuild failed for {db.name}: {exc} — run"
+                " masora index <base-dir> --repo <path> by hand"
+            )
+    return hints
 
 
 def _report_corrupt(db: Path, diags: list[Diag]) -> None:

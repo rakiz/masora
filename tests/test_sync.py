@@ -13,6 +13,7 @@ from helpers import (
     ULID_D1A,
     ULID_L1,
     ULID_L2,
+    ULID_L3,
     ULID_R1A,
     ULID_V1A,
     ULID_V2A,
@@ -303,7 +304,14 @@ def test_sync_v2_claim_with_pending_founder_is_accepted(repo, capsys):
     assert "synced: 2 pending event(s)" in out
 
 
-def test_sync_gc_race_surfaces_at_merged_result(repo, tmp_path, capsys):
+def test_sync_gc_race_drops_collected_lineage_from_the_merged_tree(repo, tmp_path, capsys):
+    """(a-M1) The gc race no longer dead-locks at the merged check: the
+    alignment imports the worker's tombstone (behind clone, clean fast path),
+    and EVERY event file of the collected lineage — the stale founder/verify
+    AND a locally-written doubt on that lineage — drops from the merged tree
+    (a tombstoned lineage can never return). The already-published collection
+    is NOT re-published (nothing pushes), the dropped doubt is NAMED in a
+    warning (never silently narrowed), and the next local check refuses it."""
     base, origin = repo
     claim_rel = "2026-09/x/01J8Z3K0000000000000000006.claim.md"
     verify_rel = "2026-09/x/01J8Z3K0000000000000000008.verify.md"
@@ -331,13 +339,37 @@ def test_sync_gc_race_surfaces_at_merged_result(repo, tmp_path, capsys):
         "2026-09/x/01J8Z3K0000000000000000002.doubt.md",
         make_doubt(ULID_D1A, ULID_L2, ULID_V3A),
     )
+    # a REAL pending event on a live lineage: the publish must proceed with
+    # it while the doubt is dropped from the published tree
+    write_event(
+        base,
+        "2026-09/y/01J8Z3K0000000000000000007.claim.md",
+        make_claim(ULID_L3, unanchored=True, anchors=OMIT, unanchored_reason="no anchors"),
+    )
 
-    code = sync_run(base)
+    code = sync_run(base, yes=True, push=True)
 
-    assert code == 1
+    # the doubt was dropped from the published tree — NAMED, not silent
+    assert code == 2  # the dropped warning + the pre-existing W-SKEW ride it
     out = capsys.readouterr().out
-    assert "E-TOMBSTONED" in out
-    assert "merged-result check" in out
+    assert "warning E-TOMBSTONED" in out
+    assert "dropped from the published tree" in out
+    assert ULID_D1A in out
+    # the publish proceeded with the live pending event only (the dropped
+    # doubt + the pre-existing W-SKEW are the two warnings on the exit line)
+    assert "synced with warnings: 2 warning(s)" in out
+    origin_tree = git(origin, "ls-tree", "-r", "--name-only", "refs/heads/main")
+    assert "2026-09/y/01J8Z3K0000000000000000007.claim.md" in origin_tree
+    assert ULID_D1A not in origin_tree
+    assert claim_rel not in origin_tree and verify_rel not in origin_tree
+    assert tombstone(ULID_L2, [ULID_L2, ULID_V3A]).strip() in (base / "deleted.toml").read_text(
+        encoding="utf-8"
+    )
+    # the doubt file stays local — and the next command refuses it there
+    # (E-TOMBSTONED at the local check: delete it or write a new lineage)
+    from masora.checker import check_base
+
+    assert any(diag.code == "E-TOMBSTONED" for diag in check_base(base).diags)
 
 
 def test_sync_drop_deletes_local_branch_closes_pr_and_deletes_remote(
@@ -1153,7 +1185,9 @@ def test_sync_push_preserves_committed_excluded_events(repo, capsys):
 def test_sync_applies_already_published_deletions_from_a_stale_main(repo, tmp_path, capsys):
     """Publication gate: the deletion evidence comes from origin/main AFTER the
     fetch — a stale local main must not resurrect another writer's published
-    (gc + tombstone) deletion."""
+    (gc + tombstone) deletion. The alignment does the applying now: the
+    behind+clean clone fast-forwards, the collected event file leaves the
+    work tree and the tombstone lands in it, so the diff is empty."""
     base, origin = repo
     write_event(base, CLAIM_REL, make_claim(ULID_L1))
     seed(base)
@@ -1173,7 +1207,10 @@ def test_sync_applies_already_published_deletions_from_a_stale_main(repo, tmp_pa
 
     assert code == 0
     out = capsys.readouterr().out
-    assert "upstream-published deletion(s) applied" in out
+    # the collection is ALREADY on origin (the alignment imported it): the
+    # origin-post-fetch baseline sees no pending tombstone additions — and
+    # nothing pushes an identical tree
+    assert "no pending events: nothing to sync" in out
     assert not (base / CLAIM_REL).exists()
     assert ULID_L1 in (base / "deleted.toml").read_text(encoding="utf-8")
     origin_tree = git(origin, "ls-tree", "-r", "--name-only", "refs/heads/main")
@@ -1373,3 +1410,531 @@ def test_two_authors_get_two_independent_pending_branches(
 
     assert rev_ok(origin, f"refs/heads/{base_branch}")
     assert rev_ok(origin, f"refs/heads/{worker_branch}")
+
+
+# --- Phase 9 W2: environment sync (M1 drop, _align_main, index rebuild) ----
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch) -> Path:
+    """Isolate MASORA_HOME for the index-rebuild tests (the index lives under
+    the masora state root — never the developer's real one)."""
+    monkeypatch.setenv("MASORA_HOME", str(tmp_path / "home"))
+    return tmp_path / "home"
+
+
+def age_built_at(db: Path) -> None:
+    """Deterministic filesystem-freshness staleness: rewind the index's
+    built_at so any later write fires the axis (the real gap is milliseconds,
+    the tolerance is FRESHNESS_TOLERANCE_S)."""
+    import sqlite3
+
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute("UPDATE meta SET value = '2000-01-01T00:00:00+00:00' WHERE key = 'built_at'")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def worker_clone(base: Path, origin: Path, tmp_path: Path, name: str = "worker") -> Path:
+    worker = tmp_path / name
+    subprocess.run(
+        ["git", "clone", str(origin), str(worker)], capture_output=True, check=True, env=git_env()
+    )
+    git(worker, "config", "user.name", "Other Author")
+    git(worker, "config", "user.email", "other@example.invalid")
+    return worker
+
+
+def test_sync_locally_gc_collected_lineage_is_dropped_from_the_merged_tree(repo, tmp_path, capsys):
+    """(a-M1) A lineage this clone gc-collected ([[deleted]] tombstone) drops
+    EVERY event file of the lineage from the merged tree — including the
+    copies origin/main still carries — so the collection publishes without
+    E-TOMBSTONED. Merge-base-independent: it holds with origin/main moved
+    past the local head (a worker published an unrelated commit meanwhile)."""
+    base, origin = repo
+    v2_rel = "2026-09/x/01J8Z3K0000000000000000005.claim.md"
+    write_event(base, CLAIM_REL, make_claim(ULID_L1))
+    write_event(base, v2_rel, make_claim(ULID_V2A, lineage=ULID_L1, reason="why"))
+    write_event(base, VERIFY_REL, make_verify(ULID_V1A, ULID_L1, ULID_L1))
+    seed(base)
+
+    # Local gc: whole-lineage tombstone + file removal; origin still carries
+    # the three files (the tombstone was never published).
+    (base / "deleted.toml").write_text(
+        tombstone(ULID_L1, [ULID_L1, ULID_V2A, ULID_V1A]), encoding="utf-8"
+    )
+    for rel in (CLAIM_REL, v2_rel, VERIFY_REL):
+        (base / rel).unlink()
+    # The merge base moves: a worker publishes an unrelated commit meanwhile.
+    worker = worker_clone(base, origin, tmp_path)
+    (worker / "base.toml").write_text('name = "test"\n# upstream\n', encoding="utf-8")
+    seed(worker, "unrelated upstream commit")
+
+    code = sync_run(base, yes=True, push=True)
+
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "E-TOMBSTONED" not in out
+    origin_tree = git(origin, "ls-tree", "-r", "--name-only", "refs/heads/main")
+    for rel in (CLAIM_REL, v2_rel, VERIFY_REL):
+        assert rel not in origin_tree
+    assert "deleted.toml" in origin_tree
+    tombstoned = git(origin, "show", "refs/heads/main:deleted.toml")
+    assert "[[deleted]]" in tombstoned
+    for ulid in (ULID_L1, ULID_V2A, ULID_V1A):
+        assert ulid in tombstoned
+
+
+def test_sync_aligns_a_behind_clean_clone_via_the_fast_path(repo, tmp_path, capsys):
+    """behind + clean → the provably-clean fast path: `merge --ff-only` moves
+    the ref, the index and the worktree in one step; plan lines are printed."""
+    base, origin = repo
+    worker = worker_clone(base, origin, tmp_path)
+    (worker / "base.toml").write_text('name = "test"\n# upstream\n', encoding="utf-8")
+    seed(worker, "upstream")
+    behind = git(base, "rev-parse", "HEAD")
+
+    code = sync_run(base)
+
+    assert code == 0
+    out = capsys.readouterr().out
+    assert git(base, "rev-parse", "HEAD") == git(origin, "rev-parse", "refs/heads/main")
+    assert git(base, "rev-parse", "HEAD") != behind
+    assert (base / "base.toml").read_text(encoding="utf-8").endswith("# upstream\n")
+    assert "aligned local main to origin/main" in out
+    assert "fast-forward" in out
+
+
+def test_sync_aligns_a_behind_dirty_deleted_toml_keeping_the_edit(repo, tmp_path, capsys):
+    """behind + dirty deleted.toml → the decomposed path: the ref AND the
+    index advance, the uncommitted local edit is preserved in the worktree,
+    and the clean paths the upstream touched are checked out."""
+    base, origin = repo
+    write_event(base, CLAIM_REL, make_claim(ULID_L1))
+    seed(base)
+    (base / "deleted.toml").write_text(
+        tombstone(ULID_L2, [ULID_L2]) + "\n# local edit\n", encoding="utf-8"
+    )
+    worker = worker_clone(base, origin, tmp_path)
+    (worker / "deleted.toml").write_text(tombstone(ULID_L3, [ULID_L3]), encoding="utf-8")
+    seed(worker, "upstream tombstone")
+
+    code = sync_run(base, yes=True)
+
+    assert code in (0, 2, 3)
+    out = capsys.readouterr().out
+    # ref advanced
+    assert git(base, "rev-parse", "HEAD") == git(origin, "rev-parse", "refs/heads/main")
+    # index advanced (nothing staged on top of the new HEAD)
+    assert git(base, "diff", "--cached", "--name-only") == ""
+    # the local edit survives in the worktree (unstaged on top of the new index)
+    assert "# local edit\n" in (base / "deleted.toml").read_text(encoding="utf-8")
+    assert git(base, "diff", "--name-only") == "deleted.toml"
+    assert "aligned local main to origin/main" in out
+
+
+def test_sync_align_keeps_a_locally_deleted_upstream_modified_file_deleted(repo, tmp_path, capsys):
+    """A file the user deleted locally (unstaged deletion) stays deleted even
+    when the upstream modified it — uncommitted work is never overwritten."""
+    base, origin = repo
+    write_event(base, CLAIM_REL, make_claim(ULID_L1))
+    (base / "notes.txt").write_text("original\n", encoding="utf-8")
+    seed(base)
+    worker = worker_clone(base, origin, tmp_path)
+    (worker / "notes.txt").write_text("upstream edit\n", encoding="utf-8")
+    seed(worker, "upstream")
+    (base / "notes.txt").unlink()
+
+    code = sync_run(base)
+
+    assert code in (0, 3)
+    assert git(base, "rev-parse", "HEAD") == git(origin, "rev-parse", "refs/heads/main")
+    assert not (base / "notes.txt").exists()
+    assert "locally-modified path(s) untouched" in capsys.readouterr().out
+
+
+def test_sync_align_removes_an_upstream_deleted_not_dirty_file(repo, tmp_path, capsys):
+    """A file the upstream deleted and the worktree does not modify is
+    unlinked from the worktree — the checkout never aborts on it (the path
+    is absent from the upstream tree, so it is never a checkout target)."""
+    base, origin = repo
+    write_event(base, CLAIM_REL, make_claim(ULID_L1))
+    seed(base)
+    (base / "notes.txt").write_text("base docs\n", encoding="utf-8")
+    seed(base, "docs")
+    # an untracked file makes the worktree dirty → the decomposed path (the
+    # provably-clean fast path would remove the file in the same merge step)
+    (base / "scratch.txt").write_text("local scratch\n", encoding="utf-8")
+    worker = worker_clone(base, origin, tmp_path)
+    (worker / "notes.txt").unlink()
+    (worker / "base.toml").write_text('name = "test"\n# upstream\n', encoding="utf-8")
+    seed(worker, "upstream removes the docs")
+
+    code = sync_run(base)
+
+    assert code in (0, 3)
+    out = capsys.readouterr().out
+    assert git(base, "rev-parse", "HEAD") == git(origin, "rev-parse", "refs/heads/main")
+    assert not (base / "notes.txt").exists()
+    assert (base / "base.toml").read_text(encoding="utf-8").endswith("# upstream\n")
+    assert "removed 1 upstream-deleted path(s)" in out
+    assert "E-REWRITE" not in out
+
+
+def test_sync_align_with_head_elsewhere_moves_only_the_ref(repo, tmp_path, capsys):
+    """HEAD checked out on another branch: the main ref advances, the
+    worktree and the index of the CURRENT branch are untouched."""
+    base, origin = repo
+    write_event(base, CLAIM_REL, make_claim(ULID_L1))
+    seed(base)
+    git(base, "checkout", "-b", "scratch")
+    scratch_content = (base / "base.toml").read_text(encoding="utf-8")
+    worker = worker_clone(base, origin, tmp_path)
+    (worker / "base.toml").write_text('name = "test"\n# upstream\n', encoding="utf-8")
+    seed(worker, "upstream")
+
+    code = sync_run(base)
+
+    assert code in (0, 3)
+    assert git(base, "rev-parse", "refs/heads/main") == git(origin, "rev-parse", "refs/heads/main")
+    # worktree + index untouched (the scratch branch still has the old content)
+    assert (base / "base.toml").read_text(encoding="utf-8") == scratch_content
+    assert git(base, "symbolic-ref", "--short", "HEAD") == "scratch"
+    capsys.readouterr()
+
+
+def test_sync_align_skips_staged_work_and_it_survives(repo, tmp_path, capsys):
+    """P4: staged work skips the alignment (read-tree would discard it) —
+    the staged edit survives untouched and the main ref stays behind."""
+    base, origin = repo
+    worker = worker_clone(base, origin, tmp_path)
+    (worker / "base.toml").write_text('name = "test"\n# upstream\n', encoding="utf-8")
+    seed(worker, "upstream")
+    (base / "base.toml").write_text('name = "test"\n# staged\n', encoding="utf-8")
+    git(base, "add", "base.toml")
+    behind = git(base, "rev-parse", "HEAD")
+
+    code = sync_run(base)
+
+    assert code in (0, 3)
+    assert git(base, "rev-parse", "HEAD") == behind  # not advanced
+    assert "base.toml" in git(base, "diff", "--cached", "--name-only")
+    assert "aligned local main" not in capsys.readouterr().out
+
+
+def test_sync_align_skips_an_in_progress_merge_state(repo, tmp_path, capsys):
+    """P3: an in-progress operation (MERGE_HEAD present) skips the alignment
+    — the merge owns the worktree."""
+    base, origin = repo
+    worker = worker_clone(base, origin, tmp_path)
+    (worker / "base.toml").write_text('name = "test"\n# upstream\n', encoding="utf-8")
+    seed(worker, "upstream")
+    git_dir = git(base, "rev-parse", "--absolute-git-dir")
+    (Path(git_dir) / "MERGE_HEAD").write_text("x" * 40 + "\n", encoding="utf-8")
+    behind = git(base, "rev-parse", "HEAD")
+
+    code = sync_run(base)
+
+    assert code in (0, 3)
+    assert git(base, "rev-parse", "HEAD") == behind
+    assert (Path(git_dir) / "MERGE_HEAD").exists()
+    capsys.readouterr()
+
+
+def test_sync_local_main_ahead_continues_with_a_note(
+    repo, tmp_path, fake_gh, github_remote, capsys
+):
+    """ahead (the legitimate --push --exclude preservation state) → a NOTE,
+    never an error: sync continues, and the same run with the same --exclude
+    is idempotent (no pending events, origin/main untouched)."""
+    base, origin = repo
+    other_rel = "2026-09/y/01J8Z3K0000000000000000006.claim.md"
+    write_event(base, CLAIM_REL, make_claim(ULID_L1))
+    write_event(base, other_rel, make_claim(ULID_L2, summary="Second claim about locking"))
+    git(base, "add", "-A")
+    git(base, "commit", "-m", "two events")
+
+    code = sync_run(base, exclude=[ULID_L2], yes=True, push=True)
+    assert code == 0
+    main_after_push = git(base, "rev-parse", "refs/heads/main")
+    capsys.readouterr()
+
+    # local main is now AHEAD of origin/main (the preservation commit)
+    code = sync_run(base, exclude=[ULID_L2], yes=True, push=True)
+
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "ahead of origin/main" in out
+    assert "masora sync --push" in out
+    assert "no pending events: nothing to sync" in out
+    assert git(base, "rev-parse", "refs/heads/main") == main_after_push
+    origin_tree = git(origin, "ls-tree", "-r", "--name-only", "refs/heads/main")
+    assert CLAIM_REL in origin_tree and other_rel not in origin_tree
+
+
+def test_sync_diverged_warns_and_proceeds(repo, tmp_path, capsys):
+    """diverged → a WARNING (E-MAIN-DIVERGED) and the mutation proceeds —
+    sync publishes against the local state, never moving either ref."""
+    base, origin = repo
+    write_event(base, CLAIM_REL, make_claim(ULID_L1))
+    seed(base)
+    worker = worker_clone(base, origin, tmp_path)
+    (worker / "base.toml").write_text('name = "test"\n# upstream\n', encoding="utf-8")
+    seed(worker, "upstream")
+    (base / "base.toml").write_text('name = "test"\n# local\n', encoding="utf-8")
+    git(base, "add", "-A")
+    git(base, "commit", "-m", "local")
+
+    code = sync_run(base, yes=True, push=True)
+
+    out = capsys.readouterr().out
+    assert "warning E-MAIN-DIVERGED" in out
+    assert "FAILED" not in out
+    # neither ref moved; the local state published on top of itself
+    assert git(base, "rev-parse", "refs/heads/main") != git(origin, "rev-parse", "refs/heads/main")
+    assert code in (0, 2)
+
+
+def test_gc_diverged_refuses_with_e_main_diverged(repo, tmp_path, capsys):
+    """gc: a diverged clone is an ERROR (ledger writes need an aligned main)."""
+    from masora.gc import run as gc_run
+
+    base, origin = repo
+    write_event(base, CLAIM_REL, make_claim(ULID_L1))
+    seed(base)
+    worker = worker_clone(base, origin, tmp_path)
+    (worker / "base.toml").write_text('name = "test"\n# upstream\n', encoding="utf-8")
+    seed(worker, "upstream")
+    (base / "base.toml").write_text('name = "test"\n# local\n', encoding="utf-8")
+    git(base, "add", "-A")
+    git(base, "commit", "-m", "local")
+
+    code = gc_run(base, [ULID_L1])
+
+    assert code == 1
+    out = capsys.readouterr().out
+    assert "error E-MAIN-DIVERGED" in out
+    assert "manual" in out or "reconcile" in out
+    assert "FAILED: 1 error(s)" in out
+
+
+def test_gc_offline_skips_the_alignment(repo, capsys, monkeypatch):
+    """An unreachable remote: gc falls back to the last fetched refs and the
+    alignment is skipped with the fetch — the collection still proceeds."""
+    from masora.diagnostics import E_GIT
+    from masora.gc import run as gc_run
+    from masora.sync import Diag, SyncError
+
+    base, _origin = repo
+    write_event(base, CLAIM_REL, make_claim(ULID_L1))
+    seed(base)
+
+    def offline(target):
+        raise SyncError(Diag("error", E_GIT, "git fetch origin failed: offline"))
+
+    monkeypatch.setattr("masora.gc._fetch", offline)
+
+    code = gc_run(base, [ULID_L1], yes=True)
+
+    assert code in (0, 2)
+    out = capsys.readouterr().out
+    assert "E-MAIN-DIVERGED" not in out
+    assert not (base / CLAIM_REL).exists()
+
+
+def test_sync_push_rebuilds_stale_indexes_at_the_source(repo, home, capsys):
+    """(c) After the solo-push --yes exit, every index keyed to the base
+    whose staleness predicate fires is rebuilt IN PLACE — an in-session
+    search then finds the claim that pre-dated the sync."""
+    from masora.index import build_index, index_stale_reason, search_index_capped
+
+    base, _origin = repo
+    write_event(base, CLAIM_REL, make_claim(ULID_L1))
+    seed(base)
+    result = build_index(base, base)
+    assert result.errors == []
+    db = result.db_path
+    # a pending note written AFTER the build → the filesystem axis fires
+    write_event(
+        base,
+        "2026-09/y/01J8Z3K0000000000000000006.claim.md",
+        make_claim(ULID_L2, summary="Second claim about locking"),
+    )
+    age_built_at(db)
+    assert index_stale_reason(db, base, base) is not None
+
+    code = sync_run(base, yes=True, push=True)
+
+    assert code == 0
+    assert index_stale_reason(db, base, base) is None
+    hits, _total, _hidden = search_index_capped(db, "statement")
+    # the PRE-EXISTING claim is still found in-session, next to the new one
+    assert {hit.lineage for hit in hits} == {ULID_L1, ULID_L2}
+
+
+def test_sync_pr_path_rebuilds_stale_indexes_too(repo, home, fake_gh, github_remote, capsys):
+    """(c) The PR path's --yes exit rebuilds the stale indexes the same way."""
+    from masora.index import build_index, index_stale_reason
+
+    base, _origin = repo
+    write_event(base, CLAIM_REL, make_claim(ULID_L1))
+    result = build_index(base, base)
+    db = result.db_path
+    write_event(
+        base,
+        "2026-09/y/01J8Z3K0000000000000000006.claim.md",
+        make_claim(ULID_L2, summary="Second claim about locking"),
+    )
+    age_built_at(db)
+    assert index_stale_reason(db, base, base) is not None
+
+    code = sync_run(base, yes=True)
+
+    assert code == 0
+    assert index_stale_reason(db, base, base) is None
+
+
+def test_gc_yes_rebuilds_the_stale_index(repo, home, capsys):
+    """(c) `masora gc --yes` rebuilds the stale index after the collection."""
+    from masora.index import build_index, index_stale_reason, search_index_capped
+
+    base, _origin = repo
+    write_event(base, CLAIM_REL, make_claim(ULID_L1))
+    seed(base)
+    result = build_index(base, base)
+    db = result.db_path
+    assert search_index_capped(db, "summary")[0] != []
+    age_built_at(db)
+
+    from masora.gc import run as gc_run
+
+    assert gc_run(base, [ULID_L1], yes=True) in (0, 2)
+
+    assert index_stale_reason(db, base, base) is None
+    assert search_index_capped(db, "summary")[0] == []
+
+
+def test_drop_does_not_rebuild_indexes(repo, home, capsys):
+    """`sync --drop --yes` is explicitly OUT of the rebuild scope."""
+    from masora.index import build_index, index_stale_reason
+
+    base, _origin = repo
+    write_event(base, CLAIM_REL, make_claim(ULID_L1))
+    result = build_index(base, base)
+    db = result.db_path
+    write_event(
+        base,
+        "2026-09/y/01J8Z3K0000000000000000006.claim.md",
+        make_claim(ULID_L2, summary="Second claim about locking"),
+    )
+    age_built_at(db)
+    assert index_stale_reason(db, base, base) is not None
+    capsys.readouterr()
+
+    code = sync_run(base, drop=True, yes=True)
+
+    assert code == 0
+    assert index_stale_reason(db, base, base) is not None  # untouched
+
+
+def test_index_rebuild_budget_exhaustion_yields_a_hint(repo, home):
+    """The per-invocation budget is checked BEFORE each db — an exhausted
+    budget leaves the db untouched and yields the by-hand hint line."""
+    from masora.index import _rebuild_indexes_for_base, build_index, index_stale_reason
+
+    base, _origin = repo
+    write_event(base, CLAIM_REL, make_claim(ULID_L1))
+    result = build_index(base, base)
+    write_event(
+        base,
+        "2026-09/y/01J8Z3K0000000000000000006.claim.md",
+        make_claim(ULID_L2, summary="Second claim about locking"),
+    )
+    age_built_at(result.db_path)
+
+    hints = _rebuild_indexes_for_base(base, budget=0.0)
+
+    assert len(hints) == 1
+    assert "budget exhausted" in hints[0]
+    assert "masora index" in hints[0]
+    assert index_stale_reason(result.db_path, base, base) is not None
+
+
+def test_index_rebuild_failure_prints_a_hint_and_keeps_the_exit_code(
+    repo, home, capsys, monkeypatch
+):
+    """A failing rebuild is a one-line hint — sync's exit code never moves."""
+    from masora.diagnostics import E_IDX_CORRUPT
+    from masora.index import Diag, IndexingError, build_index
+
+    base, _origin = repo
+    write_event(base, CLAIM_REL, make_claim(ULID_L1))
+    result = build_index(base, base)
+    age_built_at(result.db_path)
+
+    def boom(*args, **kwargs):
+        raise IndexingError(Diag("error", E_IDX_CORRUPT, "index unusable"))
+
+    monkeypatch.setattr("masora.index.build_index", boom)
+
+    code = sync_run(base, yes=True, push=True)
+
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "index rebuild failed" in out
+    assert "masora index" in out
+
+
+def test_sync_no_pending_after_alignment_rebuilds_stale_indexes(repo, home, tmp_path, capsys):
+    """The no-pending early return skips the publish mutation — but not the
+    alignment's: when _align_main advanced the ref (the worktree followed),
+    the indexes keyed to the base are stale on the base-HEAD axis and are
+    rebuilt on that path too (best-effort, same hint semantics)."""
+    from masora.index import build_index, index_stale_reason
+
+    base, origin = repo
+    write_event(base, CLAIM_REL, make_claim(ULID_L1))
+    seed(base)
+    result = build_index(base, base)
+    db = result.db_path
+    assert index_stale_reason(db, base, base) is None
+    # a worker pushes a non-event commit: the clone is behind, the alignment
+    # advances main, and nothing is pending
+    worker = worker_clone(base, origin, tmp_path)
+    (worker / "base.toml").write_text('name = "test"\n# upstream\n', encoding="utf-8")
+    seed(worker, "upstream")
+
+    code = sync_run(base)
+
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "no pending events: nothing to sync" in out
+    assert "aligned local main to origin/main" in out
+    # the alignment moved HEAD past the stored base_head — fresh again only
+    # because the rebuild ran on this path
+    assert index_stale_reason(db, base, base) is None
+
+
+def test_sync_no_pending_without_alignment_skips_the_rebuild(repo, home, capsys):
+    """A no-op alignment mutates nothing: the early return leaves the
+    indexes untouched (staleness from local writes stays the hook's/
+    W-IDX-STALE's job — sync owns only what its own run moved)."""
+    from masora.index import build_index, index_stale_reason
+
+    base, _origin = repo
+    write_event(base, CLAIM_REL, make_claim(ULID_L1))
+    seed(base)
+    result = build_index(base, base)
+    db = result.db_path
+    age_built_at(db)
+    assert index_stale_reason(db, base, base) is not None
+
+    code = sync_run(base)
+
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "no pending events: nothing to sync" in out
+    assert "aligned local main" not in out
+    assert index_stale_reason(db, base, base) is not None

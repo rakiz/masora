@@ -199,7 +199,7 @@ the agent at audit; the fail-closed refusals credited every time).
   resolver, no displayed-version requirement (fully-refuted lineages
   amend); resolution before the anchor pass; active `same-as` alias refuses
   (`E-MCP-ALIASED`), dangling does not; founder mode byte-identical.
-- [ ] W2 — environment sync: clone auto-alignment (`fetch` + `ff-only`
+- [x] W2 — environment sync: clone auto-alignment (`fetch` + `ff-only`
   before ANY gc/sync mutation; refuse with a diagnostic naming the remedy
   when ff is impossible — today the E-TOMBSTONED deadlock on a stale main
   needed manual git surgery); E-MCP-GRAPH split into distinct codes
@@ -207,6 +207,14 @@ the agent at audit; the fail-closed refusals credited every time).
   two causes, two remedies today); index rebuild or explicit suggestion
   after sync (the FTS orphan: "no results" for an existing claim, the
   SessionStart hook misses intra-session changes).
+  → DONE 2026-11-21 (design ×3 rounds + 2 reviews with real git
+  experiments; impl + 2 review rounds): full record in CHANGELOG
+  [Unreleased]. The design reviews caught that the naive `merge --ff-only`
+  RESURRECTS gc-collected events and is refused in the exact target
+  scenario — the shipped fix is the decomposed ref-first fast-forward plus
+  the merge-base-independent lineage-aware merged-tree drop (the actual
+  deadlock killer); E-MCP-GRAPH retired for E-GRAPH-PROVIDER/STALE/ABSENT;
+  index rebuild at the mutation source on the staleness predicate.
 - [ ] W3 — duplicate candidates at write: before a note commits, a pre-write
   sweep surfaces near-matching lineages in the did-you-mean style of
   resolve_anchors ("this statement may overlap lineage 01M3Z9K8…"). The

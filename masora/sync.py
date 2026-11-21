@@ -11,9 +11,10 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import tomllib
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import yaml
@@ -24,6 +25,7 @@ from .diagnostics import (
     E_FOUNDER,
     E_GC_UNAVAILABLE,
     E_GIT,
+    E_MAIN_DIVERGED,
     E_MERGE_BASE,
     E_NO_ORIGIN,
     E_REWRITE,
@@ -31,6 +33,7 @@ from .diagnostics import (
     E_SYNC_STACKED,
     E_TOMBSTONE_SHAPE,
     E_TOMBSTONE_SHRINK,
+    E_TOMBSTONED,
     W_SYNC_STACKED,
     CheckFailure,
     Diag,
@@ -219,8 +222,29 @@ def _run_publish(
         _require_repo_root(base_dir)
         _remote_url(base_dir)
         _fetch(base_dir)
-        origin_main = _origin_main(base_dir)
+        # The diff base is captured BEFORE the alignment: the alignment moves
+        # local main to origin/main, but the local worktree's uncommitted
+        # state was authored against the PRE-alignment head — the merge-base
+        # relative scans (rewrites, deletions, tombstone shrink) must judge
+        # it against that history, not against the state the alignment
+        # imported.
         merge_base = _merge_base(base_dir)
+        main_before_align = _optional_rev(base_dir, f"refs/heads/{MAIN_BRANCH}")
+        try:
+            _align_main(base_dir)
+        except SyncError as exc:
+            if exc.diag.code != E_MAIN_DIVERGED:
+                raise
+            # Diverged: a WARNING and the mutation proceeds — the
+            # lineage-aware merged-tree drop already removed the collected
+            # lineages that used to deadlock publication here. gc raises the
+            # same code as an error (its ledger writes need an aligned main).
+            print(f"  {replace(exc.diag, severity='warning').render()}")
+        # Whether the alignment advanced local main — the marker that the
+        # worktree/index followed (the ref always moves first): even a
+        # publish-less sync then leaves the base-HEAD staleness axis fired.
+        aligned_main = _optional_rev(base_dir, f"refs/heads/{MAIN_BRANCH}") != main_before_align
+        origin_main = _origin_main(base_dir)
         branch = pending_branch(base_dir)
     except SyncError as exc:
         print(f"  {exc.diag.render()}")
@@ -404,6 +428,33 @@ def _run_publish(
             for diag in errors:
                 print(f"  {diag.render()}")
 
+            # Pending events sitting on a LOCALLY tombstoned lineage: the M1
+            # drop removes them from the published tree (a tombstoned lineage
+            # can never return — FORMAT.md §7.10). Never silently: each is
+            # named here, removed from the pending set below, and left in the
+            # worktree where the next check refuses it until reconciled.
+            collected_lineages = {lineage for lineage, _ulid in pairs_local}
+            collected_event_ids = {ulid for _lineage, ulid in de_local}
+            dropped_pending: list[str] = []
+            for event_id in selected_added:
+                event = local_events[event_id]
+                if event.lineage in collected_lineages or event.id in collected_event_ids:
+                    dropped_pending.append(event_id)
+                    diag = Diag(
+                        "warning",
+                        E_TOMBSTONED,
+                        f"event {event_id} ({event.path}) is dropped from the published tree:"
+                        " its lineage is locally tombstoned (deleted.toml) — it stays pending"
+                        " locally and will refuse check until reconciled; record the correction"
+                        " as a NEW lineage (FORMAT.md §7.10)",
+                        event.path,
+                    )
+                    print(f"  {diag.render()}")
+                    warnings.append(diag)
+            publishable_added = [
+                event_id for event_id in selected_added if event_id not in dropped_pending
+            ]
+
             if errors:
                 print("merged-result check skipped: diff errors above")
             else:
@@ -419,6 +470,7 @@ def _run_publish(
                     origin_events,
                     skip_paths={local_events[event_id].path for event_id in excluded_ids},
                     dead_paths=dead_paths,
+                    local_events=local_events,
                 )
                 merged = check_base(merged_dir)
                 print(
@@ -439,22 +491,36 @@ def _run_publish(
             applied_upstream = sorted(
                 event_id for event_id in local_events if event_id in origin_dead_ids
             )
+            # The tombstone baseline for "is there work to publish" is
+            # origin/main's POST-FETCH table, not the merge-base: rows the
+            # origin already carries are the collection's own published state
+            # — re-publishing them would push an identical tree. The
+            # merge-base sets remain ONLY in the shrink check above (a
+            # worktree loss is judged against the history the local file was
+            # authored on).
             has_pending = (
-                bool(selected_added)
-                or bool(pairs_local - pairs_base)
-                or bool(de_local - de_base)
+                bool(publishable_added)
+                or bool(pairs_local - pairs_origin)
+                or bool(de_local - de_origin)
                 or bool(applied_upstream)
             )
             if not has_pending:
                 print("no pending events: nothing to sync")
+                if aligned_main:
+                    # Nothing publishes, but the alignment moved the ref (and
+                    # the worktree with it): the base-HEAD staleness axis is
+                    # fired and no other rebuild owner runs on this path —
+                    # rebuild here too (best-effort, same hint semantics as
+                    # the publish tail; exit codes untouched).
+                    _rebuild_indexes(base_dir)
                 if warnings:
                     print(f"synced with warnings: {len(warnings)} warning(s)")
                     return 2
                 print("synced: 0 pending event(s)")
                 return 0
 
-            pending = [local_events[event_id] for event_id in selected_added]
-            removed = len(pairs_local - pairs_base) + len(de_local - de_base)
+            pending = [local_events[event_id] for event_id in publishable_added]
+            removed = len(pairs_local - pairs_origin) + len(de_local - de_origin)
             if not yes:
                 print(_pr_body(pending, warnings, local_events, removed), end="")
                 action = "push to origin/main" if push else "publish (one branch and one PR)"
@@ -506,16 +572,34 @@ def _run_publish(
         print("FAILED: 1 error(s)")
         return 1
 
+    # The publish mutation just moved the shared ledger past this clone's
+    # indexes: rebuild the stale ones HERE, at the source (the trigger is
+    # index_stale_reason, the budget is per invocation) — exit codes are
+    # never affected by the rebuild outcome.
+    _rebuild_indexes(base_dir)
+
     if warnings:
         print(f"synced with warnings: {len(warnings)} warning(s)")
         return 2
     tombstone_note = (
-        " + tombstone additions" if (pairs_local - pairs_base) or (de_local - de_base) else ""
+        " + tombstone additions" if (pairs_local - pairs_origin) or (de_local - de_origin) else ""
     )
     if applied_upstream:
         tombstone_note += f" + {len(applied_upstream)} upstream-published deletion(s) applied"
-    print(f"synced: {len(selected_added)} pending event(s){tombstone_note}")
+    print(f"synced: {len(publishable_added)} pending event(s){tombstone_note}")
     return 0
+
+
+def _rebuild_indexes(base_dir: Path) -> None:
+    """Rebuild the base's stale indexes at the publication source (W2c).
+
+    Function-level import: index.py imports sync at module level, so a module
+    import here would be circular. Best-effort — hint lines only, never an
+    exit-code change (the caller prints whatever the helper reports)."""
+    from .index import _rebuild_indexes_for_base
+
+    for hint in _rebuild_indexes_for_base(base_dir):
+        print(f"  {hint}")
 
 
 def _run_drop(base_dir: Path, yes: bool = False) -> int:
@@ -856,10 +940,31 @@ def _build_merged(
     origin_events: dict[str, EventFile],
     skip_paths: set[str] | None = None,
     dead_paths: set[str] | None = None,
+    local_events: dict[str, EventFile] | None = None,
 ) -> None:
     shutil.copytree(origin_dir, merged_dir)
     dropped_paths = skip_paths or set()
     dead_paths = dead_paths or set()
+    # The lineage-aware drop (M1): a lineage this clone's deleted.toml
+    # tombstoned at the LINEAGE level ([[deleted]] rows) drops EVERY event
+    # file of that lineage from the merged tree; the event-level
+    # [[deleted_events]] rows drop exactly their event files — both from the
+    # origin copy via unlink and from the local copy loop via the gate below,
+    # independent of the merge base. Correctness rests on the tombstone
+    # invariant: a local row exists only for lineages gc judged published
+    # (or compact-recorded ids), so this can never swallow a live lineage;
+    # without it a clone that already ran `masora gc` could never sync again
+    # while origin/main still carries the collected files (the merged check
+    # would refuse its own tombstoned events) — the deadlock.
+    collected_lineages = {lineage for lineage, _ulid in pairs_local}
+    collected_event_ids = {ulid for _lineage, ulid in de_local}
+    collected_paths = {
+        event.path
+        for event in (*origin_events.values(), *(local_events or {}).values())
+        if event.lineage in collected_lineages or event.id in collected_event_ids
+    }
+    for rel in sorted(collected_paths):
+        (merged_dir / rel).unlink(missing_ok=True)
     for path in sorted(base_dir.rglob("*")):
         if ".git" in path.parts or not path.is_file():
             continue
@@ -870,6 +975,9 @@ def _build_merged(
             # An --only/--exclude selection: the excluded pending events stay
             # out of the published tree so the merged result is validated —
             # and published — without them.
+            continue
+        if str(rel) in collected_paths:
+            # A lineage this clone's gc tombstoned (above): never re-copied.
             continue
         if str(rel) in dead_paths:
             # Already tombstoned on origin/main (another writer's published
@@ -1323,6 +1431,184 @@ def _optional_rev(base_dir: Path, rev: str) -> str | None:
         env=git_env(),
     )
     return proc.stdout.strip() if proc is not None and proc.returncode == 0 else None
+
+
+class AlignAborted(Exception):
+    """`_align_main` stopped BEFORE mutating anything (the caller's deadline
+    spent between steps) — the hook swallows it silently; sync never passes
+    a deadline and never sees it."""
+
+
+_IN_PROGRESS_OP_PATHS = (
+    "MERGE_HEAD",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "rebase-merge",
+    "rebase-apply",
+)
+
+_AHEAD_NOTE = (
+    "note: local {main} is ahead of {remote}/{main} ({count} commit(s)) — publish the local"
+    " state with `masora sync --push`; continuing against the local state"
+)
+
+_DIVERGED_MESSAGE = (
+    "local {main} and {remote}/{main} have diverged — refusing to move either ref; reconcile"
+    " by hand (a backup branch first: git branch <name>, then either publish the local"
+    " state with `masora sync --push` or fast-forward with `masora reset --from-origin`,"
+    " which is always an explicit human decision)"
+)
+
+
+def _align_main(base_dir: Path, *, quiet: bool = False, deadline: float | None = None) -> None:
+    """Bring the clone's local `main` to `origin/main` after the caller's
+    `_fetch` — the environment-sync step that keeps a stale clone publishable
+    (MASORA_DESIGN.md §12).
+
+    Never merges, rebases, or forces: a fast-forward decomposed into
+    `update-ref` + `read-tree` + a path-scoped worktree checkout, so
+    locally-modified files survive the alignment (the fast path
+    `merge --ff-only` is taken ONLY when the worktree is provably clean).
+    Triage and severity:
+
+    - behind (local main is an ancestor of origin/main) → align; uncommitted
+      edits on paths the upstream did not touch are preserved untouched.
+    - ahead (origin/main is an ancestor of local main — the legitimate
+      `--exclude` preservation state) → a NOTE, never an error.
+    - diverged → `E-MAIN-DIVERGED`: a warning sync and the hook skip on
+      (the mutation proceeds — the lineage-aware merged-tree drop already
+      removed the collected-lineage deadlock), gc raises it as an ERROR
+      because a ledger write needs an aligned main.
+
+    Preconditions, each a silent skip when it fails: origin/main and local
+    main resolve (P1/P2), no in-progress operation (P3), no STAGED work
+    (P4 — `read-tree` would discard it; uncommitted unstaged work is
+    tolerated, staged work is not).
+
+    `quiet` suppresses every print (the hook); `deadline` (a monotonic
+    timestamp) is checked between steps and aborts via `AlignAborted` —
+    never mid-step.
+    """
+
+    def _tick() -> None:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise AlignAborted(f"alignment deadline spent before main could align in {base_dir}")
+
+    upstream = _optional_rev(base_dir, f"refs/remotes/{REMOTE}/{MAIN_BRANCH}")
+    old_head = _optional_rev(base_dir, f"refs/heads/{MAIN_BRANCH}")
+    if upstream is None or old_head is None or upstream == old_head:
+        return  # P1/P2 or already aligned
+    git_dir = _git(base_dir, "rev-parse", "--absolute-git-dir")
+    if any((Path(git_dir) / marker).exists() for marker in _IN_PROGRESS_OP_PATHS):
+        return  # P3: an in-progress operation owns the worktree
+    if _git(base_dir, "ls-files", "-u"):
+        return  # P3: unresolved conflicts
+    staged = _diff_paths(base_dir, "--cached")
+    if staged:
+        return  # P4: staged work — read-tree would discard it
+    unstaged = _diff_paths(base_dir)
+    untracked = _ls_others(base_dir)
+    dirty = unstaged | staged | untracked
+    changed = _diff_paths(base_dir, old_head, upstream)
+    up_tree = _ls_tree_paths(base_dir, upstream)
+    behind = _is_ancestor(base_dir, old_head, upstream)
+    ahead = _is_ancestor(base_dir, upstream, old_head)
+    if not behind and not ahead:
+        raise SyncError(
+            Diag(
+                "error",
+                E_MAIN_DIVERGED,
+                _DIVERGED_MESSAGE.format(main=MAIN_BRANCH, remote=REMOTE),
+            )
+        )
+    if not behind:
+        if not quiet:
+            count = _git(base_dir, "rev-list", "--count", f"{upstream}..{old_head}")
+            print(_AHEAD_NOTE.format(main=MAIN_BRANCH, remote=REMOTE, count=count))
+        return
+    _tick()
+    if not dirty and _head_branch(base_dir) == MAIN_BRANCH:
+        _git(base_dir, "merge", "--ff-only", f"{REMOTE}/{MAIN_BRANCH}")
+        if not quiet:
+            print(
+                f"aligned local {MAIN_BRANCH} to {REMOTE}/{MAIN_BRANCH}"
+                f" ({old_head[:12]} → {upstream[:12]}, fast-forward)"
+            )
+        return
+    _tick()
+    _git(base_dir, "update-ref", f"refs/heads/{MAIN_BRANCH}", upstream)
+    _tick()
+    safe_checkout = sorted(path for path in changed & up_tree if path not in dirty)
+    upstream_deleted = sorted((changed - up_tree) - dirty)
+    if _head_branch(base_dir) == MAIN_BRANCH:
+        # Index-only tree update (no -u: the worktree is updated path-scoped
+        # below, so locally-modified files the upstream did not send keep
+        # their worktree content).
+        _git(base_dir, "read-tree", upstream)
+        for rel in safe_checkout:
+            _tick()
+            _git(base_dir, "checkout", "--", rel)
+        for rel in upstream_deleted:
+            _tick()
+            (base_dir / rel).unlink(missing_ok=True)
+    if not quiet:
+        print(
+            f"aligned local {MAIN_BRANCH} to {REMOTE}/{MAIN_BRANCH}"
+            f" ({old_head[:12]} → {upstream[:12]})"
+        )
+        if safe_checkout:
+            print(f"  checked out {len(safe_checkout)} path(s) from {REMOTE}/{MAIN_BRANCH}")
+        if upstream_deleted:
+            print(f"  removed {len(upstream_deleted)} upstream-deleted path(s) from the worktree")
+        if dirty & changed:
+            print(
+                f"  left {len(dirty & changed)} locally-modified path(s) untouched"
+                " (uncommitted work is never overwritten; their index entries now hold"
+                " the upstream content — the local edit shows as unstaged, so re-stage"
+                " or commit deliberately rather than `git commit -a`)"
+            )
+
+
+def _diff_paths(base_dir: Path, *args: str) -> set[str]:
+    proc = run_git(
+        ["git", "-C", str(base_dir), "diff", "--name-only", *args],
+        capture_output=True,
+        text=True,
+        env=git_env(),
+    )
+    return set(proc.stdout.splitlines()) if proc is not None and proc.returncode == 0 else set()
+
+
+def _ls_others(base_dir: Path) -> set[str]:
+    """Untracked (and not ignored) worktree paths — they count as dirty: a
+    path-scoped checkout or unlink must never destroy a local file."""
+    proc = run_git(
+        ["git", "-C", str(base_dir), "ls-files", "--others", "--exclude-standard"],
+        capture_output=True,
+        text=True,
+        env=git_env(),
+    )
+    return set(proc.stdout.splitlines()) if proc is not None and proc.returncode == 0 else set()
+
+
+def _ls_tree_paths(base_dir: Path, rev: str) -> set[str]:
+    proc = run_git(
+        ["git", "-C", str(base_dir), "ls-tree", "-r", "--name-only", rev],
+        capture_output=True,
+        text=True,
+        env=git_env(),
+    )
+    return set(proc.stdout.splitlines()) if proc is not None and proc.returncode == 0 else set()
+
+
+def _is_ancestor(base_dir: Path, ancestor: str, descendant: str) -> bool:
+    proc = run_git(
+        ["git", "-C", str(base_dir), "merge-base", "--is-ancestor", ancestor, descendant],
+        capture_output=True,
+        text=True,
+        env=git_env(),
+    )
+    return proc is not None and proc.returncode == 0
 
 
 def _head_branch(base_dir: Path) -> str | None:

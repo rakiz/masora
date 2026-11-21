@@ -63,6 +63,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from .diagnostics import E_GRAPH_ABSENT, E_GRAPH_PROVIDER, E_GRAPH_STALE
 from .sync import git_env, run_git
 
 CONTRACT_VERSION = 1
@@ -142,8 +143,14 @@ class CppgraphRegistry:
     """The two `code` registry entries plus provenance (MASORA_DESIGN.md §5.2).
 
     `fingerprints`/`edges` are None when the provider is unavailable
-    (`unknown` shadows, §6.2); `reason` states why — None when available or
-    when the absence is deliberate/silent (no graph store, `no_cppgraph`).
+    (`unknown` shadows, §6.2); `reason` states why — None when available.
+    `code` classifies the unavailability cause exhaustively (every return
+    path of `cppgraph_registry` sets exactly one), so consumers choose their
+    own remedy (MASORA_DESIGN.md §12: the anchored-write gate re-indexes,
+    a mid-verify failure retries first): E-GRAPH-PROVIDER (binary/spawn),
+    E-GRAPH-STALE (behind HEAD or currency-unverifiable), E-GRAPH-ABSENT
+    (no store — silent on the observing surfaces, loud only at the write
+    gate). None when deliberately silent (`no_cppgraph`).
     """
 
     fingerprints: Callable[[str, str], str | None] | None
@@ -151,6 +158,7 @@ class CppgraphRegistry:
     db: Path | None
     graph_commit: str | None
     reason: str | None
+    code: str | None = None
     # The per-identity document lookup (spawn + cache), present exactly when
     # the registry is available; `resolve` routes through it.
     _lookup: Callable[[str], dict | None] | None = None
@@ -605,20 +613,22 @@ def repo_head(repo: Path) -> str | None:
 def cppgraph_registry(repo: Path, *, no_cppgraph: bool = False) -> CppgraphRegistry:
     """The default `code` entries for both provider registries (MASORA_DESIGN.md §5.2, §6.2).
 
-    `no_cppgraph` forces file-only. Unavailable with a stated `reason` when
-    the spawn cannot answer honestly or the graph is not at HEAD (§5.2:
-    re-index first → `unknown` shadows); a missing store and `no_cppgraph`
-    are silent (cppgraph is optional).
+    `no_cppgraph` forces file-only. Unavailable with a stated `reason` and an
+    EXHAUSTIVE cause `code` (E-GRAPH-PROVIDER / E-GRAPH-STALE /
+    E-GRAPH-ABSENT, see `CppgraphRegistry`) when the spawn cannot answer
+    honestly or the graph is not at HEAD (§5.2: re-index first → `unknown`
+    shadows); a missing store and `no_cppgraph` are silent on the observing
+    surfaces (the write gate is the one loud E-GRAPH-ABSENT consumer).
     """
     if no_cppgraph:
-        return CppgraphRegistry(None, None, None, None, None)
+        return CppgraphRegistry(None, None, None, None, None, None)
     db = discover_graph_db(repo)
     if db is None:
-        return CppgraphRegistry(None, None, None, None, None)
+        return CppgraphRegistry(None, None, None, None, None, E_GRAPH_ABSENT)
     try:
         doc = _spawn_document(repo, [], FINGERPRINT_TIMEOUT_S)
     except ProviderUnavailable as exc:
-        return CppgraphRegistry(None, None, db, None, str(exc))
+        return CppgraphRegistry(None, None, db, None, str(exc), E_GRAPH_PROVIDER)
     commit = doc["graph_source_commit"]
     head = doc["repo_head"]
     if commit is None or head is None:
@@ -629,6 +639,7 @@ def cppgraph_registry(repo: Path, *, no_cppgraph: bool = False) -> CppgraphRegis
             commit,
             f"cannot verify the graph is current (indexed commit: {commit or 'none'},"
             f" HEAD: {head or 'none'}) — code anchors report unknown",
+            E_GRAPH_STALE,
         )
     if commit != head:
         behind = " (the graph is behind HEAD)" if doc["graph_behind_head"] else ""
@@ -639,6 +650,7 @@ def cppgraph_registry(repo: Path, *, no_cppgraph: bool = False) -> CppgraphRegis
             commit,
             f"the graph was indexed at {commit[:12]} but HEAD is {head[:12]}{behind}"
             " — re-index with cppgraph; code anchors report unknown (MASORA_DESIGN.md §5.2)",
+            E_GRAPH_STALE,
         )
     resolved_repo = repo.resolve()
     lookup = _lookup_factory(resolved_repo)
@@ -655,4 +667,4 @@ def cppgraph_registry(repo: Path, *, no_cppgraph: bool = False) -> CppgraphRegis
         entry = lookup(identity)
         return entry["edge_snapshot"] if entry else None
 
-    return CppgraphRegistry(fingerprint, edge_snapshot, db, commit, None, lookup)
+    return CppgraphRegistry(fingerprint, edge_snapshot, db, commit, None, None, lookup)

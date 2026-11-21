@@ -28,7 +28,9 @@ from .sync import (
     REMOTE,
     EventFile,
     SyncError,
+    _align_main,
     _fetch,
+    _optional_rev,
     _render_tombstone,
     _scan_events,
     _tombstone_pairs,
@@ -86,19 +88,30 @@ def run(base_dir: Path, lineages: list[str], yes: bool = False) -> int:
         print(f"FAILED: {len(pre.errors)} error(s) (pre-check) — gc blocked")
         return 1
 
+    # The alignment (inside _build_plan, via the published-ness fetch) may
+    # have moved local main BEFORE the plan — the plan line must own that:
+    # the plan phase is not literally write-free when the ref advanced (m5).
+    main_before = _optional_rev(base_dir, f"refs/heads/{MAIN_BRANCH}")
     try:
         plan = _build_plan(base_dir, requested, pre)
     except GcError as exc:
         print(f"  {exc.diag.render()}")
         print("FAILED: 1 error(s)")
         return 1
+    aligned = _optional_rev(base_dir, f"refs/heads/{MAIN_BRANCH}") != main_before
 
     _print_plan(plan)
     if not plan.lineages:
         print("nothing to collect: every requested lineage is already tombstoned")
         return 0
     if not yes:
-        print("plan only: nothing written — re-run with --yes to delete")
+        if aligned:
+            print(
+                "plan only: nothing written except the local main alignment above —"
+                " re-run with --yes to delete"
+            )
+        else:
+            print("plan only: nothing written — re-run with --yes to delete")
         return PLAN_EXIT
 
     # Only published lineages reach the ledger: an unpublished-only run
@@ -132,6 +145,13 @@ def run(base_dir: Path, lineages: list[str], yes: bool = False) -> int:
     if unpublished:
         summary += f", {unpublished} unpublished (no tombstone)"
     print(summary)
+    # The deletion just moved the base past its indexes: rebuild the stale
+    # ones here (best-effort, exit codes untouched) — the same source-side
+    # rebuild sync performs after its own --yes exits.
+    from .index import _rebuild_indexes_for_base  # function-level: index.py imports sync
+
+    for hint in _rebuild_indexes_for_base(base_dir):
+        print(f"  {hint}")
     if warnings:
         print(f"collected with warnings: {warnings} warning(s)")
         return 2
@@ -247,8 +267,16 @@ def _origin_tree_paths(base_dir: Path) -> set[str] | None:
         _fetch(base_dir)
     except SyncError:
         # Offline or unreachable remote: the last fetched origin/main is the
-        # best available evidence — read it directly instead of failing.
+        # best available evidence — read it directly instead of failing. The
+        # alignment is skipped with it (nothing fetched = nothing to align).
         pass
+    else:
+        try:
+            _align_main(base_dir)
+        except SyncError as exc:
+            # A diverged clone is an ERROR for gc (its ledger writes need an
+            # aligned main); sync/hook treat the same code as warning/skip.
+            raise GcError(exc.diag) from exc
     rev = run_git(
         [
             "git",

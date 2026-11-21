@@ -801,3 +801,93 @@ def test_prompt_shipped_script_dedups_by_session_id(tmp_path):
     assert first.stdout.startswith(PROMPT_USAGE_LINE)
     assert second.returncode == 0 and second.stderr == ""
     assert second.stdout == ""
+
+
+# --- Phase 9 W2: _fast_forward delegates to sync's _align_main -------------
+
+
+def test_hook_aligns_a_behind_dirty_base_silently(tmp_path):
+    """Delegation: a behind clone with an uncommitted edit aligns through
+    sync's _align_main — the ref advances, the edit survives, and the hook
+    stays silent (the two-line cap holds)."""
+    _home, origin, base, _code = base_scenario(tmp_path)
+    other = tmp_path / "other"
+    subprocess.run(["git", "clone", str(origin), str(other)], capture_output=True, check=True)
+    (other / "base.toml").write_text('name = "test"\n# upstream\n', encoding="utf-8")
+    git(other, "add", "-A")
+    git(other, "commit", "-m", "upstream")
+    git(other, "push", "origin", "main")
+    (base / "notes.txt").write_text("local edit\n", encoding="utf-8")
+    behind = git(base, "rev-parse", "HEAD")
+
+    assert session_start() == 0
+
+    assert git(base, "rev-parse", "HEAD") != behind
+    assert git(base, "rev-parse", "HEAD") == git(origin, "rev-parse", "refs/heads/main")
+    assert (base / "notes.txt").read_text(encoding="utf-8") == "local edit\n"
+
+
+def test_hook_skips_staged_work_silently(tmp_path, capsys):
+    """P4 through the hook: staged work skips the alignment silently — the
+    staged edit survives and the main ref stays behind."""
+    _home, origin, base, _code = base_scenario(tmp_path)
+    other = tmp_path / "other"
+    subprocess.run(["git", "clone", str(origin), str(other)], capture_output=True, check=True)
+    (other / "base.toml").write_text('name = "test"\n# upstream\n', encoding="utf-8")
+    git(other, "add", "-A")
+    git(other, "commit", "-m", "upstream")
+    git(other, "push", "origin", "main")
+    (base / "base.toml").write_text('name = "test"\n# staged\n', encoding="utf-8")
+    git(base, "add", "base.toml")
+    behind = git(base, "rev-parse", "HEAD")
+
+    assert session_start() == 0
+
+    assert git(base, "rev-parse", "HEAD") == behind
+    assert "base.toml" in git(base, "diff", "--cached", "--name-only")
+
+
+def test_hook_alignment_deadline_is_honored(tmp_path, capsys, monkeypatch):
+    """A spent deadline aborts the alignment BEFORE the ref moves — the hook
+    swallows AlignAborted silently (exit 0, at most the usage line)."""
+    import masora.hook as hook_mod
+
+    _home, origin, base, _code = base_scenario(tmp_path)
+    other = tmp_path / "other"
+    subprocess.run(["git", "clone", str(origin), str(other)], capture_output=True, check=True)
+    (other / "base.toml").write_text('name = "test"\n# upstream\n', encoding="utf-8")
+    git(other, "add", "-A")
+    git(other, "commit", "-m", "upstream")
+    git(other, "push", "origin", "main")
+    behind = git(base, "rev-parse", "HEAD")
+    monkeypatch.setattr(hook_mod, "HOOK_GIT_TIMEOUT_S", 0.0)
+
+    assert session_start() == 0
+
+    assert git(base, "rev-parse", "HEAD") == behind
+    lines = [line for line in capsys.readouterr().out.splitlines() if line]
+    assert len(lines) <= 2
+
+
+def test_hook_fast_forward_delegates_to_align_main(tmp_path, monkeypatch):
+    """_fast_forward fetches, then delegates to _align_main with quiet=True
+    and a deadline derived from HOOK_GIT_TIMEOUT_S."""
+    import masora.hook as hook_mod
+
+    _home, _origin, base, _code = base_scenario(tmp_path)
+    calls = []
+
+    from masora.diagnostics import Diag
+
+    def spy(base_dir, *, quiet, deadline):
+        calls.append((base_dir, quiet, deadline))
+        raise hook_mod.SyncError(Diag("error", "E-GIT", "spy"))
+
+    monkeypatch.setattr(hook_mod, "_align_main", spy)
+
+    hook_mod._fast_forward(base)
+
+    assert len(calls) == 1
+    assert calls[0][0] == base
+    assert calls[0][1] is True
+    assert calls[0][2] is not None

@@ -35,10 +35,14 @@ injection, §10.1 channel 2).
 
 ## The hook's work (session_start) — silent by contract
 
-1. Per configured base (`[bases.*]` from the user config): fetch + `merge
-   --ff-only` — NEVER force, NEVER rebase; any failure (diverged clone,
-   network, dirty tree) skips the base SILENTLY; `masora doctor` is the
-   surface that reports clone health.
+1. Per configured base (`[bases.*]` from the user config): fetch, then sync's
+   `_align_main` (quiet, on `HOOK_GIT_TIMEOUT_S`) — the local `main` ref
+   fast-forwards to `origin/main` (update-ref + read-tree + a path-scoped
+   worktree checkout that preserves uncommitted local edits; `merge --ff-only`
+   only when the worktree is provably clean) — NEVER force, NEVER merge,
+   NEVER rebase; any failure (diverged clone `E-MAIN-DIVERGED`, network,
+   staged work, an in-progress operation, the deadline) skips the base
+   SILENTLY.
 2. Per (base, repo) index job (repos from the stored index metas, the same
    source doctor uses): the four-axis `index_stale_reason` decides a
    rebuild, bounded by `REBUILD_BUDGET_S` — a hard wall-clock budget, one of
@@ -59,8 +63,10 @@ injection, §10.1 channel 2).
 - The hook runs in the background at session start: it must never block a
   session, never prompt (all spawns through `sync.run_git`/`git_env` with
   timeouts), never print more than two lines (the summary + the usage rule).
-- The hook NEVER mutates git history: fetch + ff-only merge only — a
-  diverged clone waits for a human (or `masora doctor`'s remedies).
+- The hook NEVER merges, rebases, or forces: fetch + a fast-forward of the
+  `main` ref (update-ref) + a path-scoped worktree checkout only — it never
+  rewrites history. A diverged clone (`E-MAIN-DIVERGED`, raised by
+  `_align_main`) waits for a human; sync/gc are the surfaces that report it.
 
 ## The prompt-time recall hook (user_prompt_submit)
 
@@ -73,8 +79,8 @@ consulted).
 - Resolution: base from the prompt's cwd via `auto_base` (mappings on
   origin, then `default_base`; nothing = silent skip); the EXISTING index
   is opened read-only — missing or stale is a SILENT SKIP, never a
-  synchronous rebuild (the SessionStart hook owns rebuilds; a rebuild here
-  would cost the prompt its budget).
+  synchronous rebuild (rebuilds live in the SessionStart hook and masora
+  sync/gc; a rebuild here would cost the prompt its budget).
 - Search: the prompt becomes an ANY-term query over the
   content/questions/keywords union (`_prompt_query` reuses the safe
   builder's tokenizer + term cap) — a long natural-language prompt under

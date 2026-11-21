@@ -666,8 +666,10 @@ def main(argv: list[str] | None = None) -> int:
         " --target forces one) and register it: Claude Code gets a SessionStart entry"
         " merged into ~/.claude/settings.json, opencode's plugin format is JS so the"
         " manual snippet is printed instead. The hook runs in the background with"
-        " SILENT failure: fetch + fast-forward each base clone, rebuild stale indexes"
-        " within the §10.1 budget, print at most one stale-lineage summary line."
+        " SILENT failure: fetch + fast-forward each base clone's main ref"
+        " (worktree-tolerant, never a merge or a force; a diverged clone is skipped"
+        " silently), rebuild stale indexes within the §10.1 budget, print at most one"
+        " stale-lineage summary line."
         " Idempotent — re-running is the update path.",
     )
     hook.add_argument(

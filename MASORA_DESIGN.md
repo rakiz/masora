@@ -970,6 +970,70 @@ SPEC.md). Item 6 was un-postponed 2026-10-08 (see above); item 8 remains postpon
     provider or a non-replayable recorded tool — see
     docs/DESIGN-replay-recheck-same-as.md §2.3.
 
+17. **Environment sync: clone auto-alignment + the collected-lineage drop** —
+    *settled 2026-11 (Phase 9 W2)*: a stale base clone must never dead-lock
+    publication nor silently diverge. Two mechanisms in `masora sync`:
+
+    (a) **Lineage-aware merged-tree drop (M1).** The merged tree drops every
+    event file of a lineage this clone's `deleted.toml` tombstoned at the
+    LINEAGE level (`[[deleted]]` rows — lineage-level, checker.py's
+    tombstone gate), and every event file whose id an `[[deleted_events]]`
+    row records (event-level) — both the origin-side copy and the local copy
+    loop, independent of the merge base. Correctness rests on the tombstone
+    invariant: a local tombstone row exists only for lineages gc judged
+    published (or compact-recorded ids), so the drop can never swallow a
+    live lineage; the rewrite-refusal scan is unchanged. This removes the
+    deadlock where a clone that already ran `masora gc` could never sync
+    while `origin/main` still carried the collected files (the merged check
+    refused its own tombstoned events, and only a sync could publish the
+    tombstone).
+
+    (b) **`_align_main(base_dir, *, quiet, deadline)`.** After the caller's
+    `_fetch` (sync, gc, the SessionStart hook), the clone's local `main`
+    fast-forwards to `origin/main` WITHOUT ever merging, rebasing, or
+    forcing: `update-ref` + `read-tree` + a path-scoped worktree checkout
+    (safe paths = paths changed between the old head and upstream, minus
+    locally-dirty paths, minus paths absent from the upstream tree —
+    upstream-deleted clean paths are unlinked from the worktree, uncommitted
+    local edits always survive; the plain `merge --ff-only` fast path is
+    taken only when the worktree is provably clean and `main` is checked
+    out). Preconditions, each a silent skip: no in-progress operation, no
+    STAGED work (read-tree would discard it). Triage severity: behind →
+    align; ahead (the legitimate `--exclude` preservation state) → a note,
+    never an error; diverged → `E-MAIN-DIVERGED` — a warning sync and the
+    hook skip on (the mutation proceeds; (a) already removed the deadlock),
+    gc refuses as an error because a ledger write needs an aligned main.
+    Neither message presents `masora reset --from-origin` as automatic: the
+    ahead note names `masora sync --push`, the diverged message names manual
+    reconcile with a backup branch. The hook delegates (quiet, on
+    `HOOK_GIT_TIMEOUT_S`), swallowing every failure.
+
+18. **The graph refusal split (E-MCP-GRAPH retired, no alias)** — *settled
+    2026-11 (Phase 9 W2)*: one code cannot tell a broken provider from a
+    stale graph from an absent store, and the surfaces need different
+    postures. `CppgraphRegistry` carries an EXHAUSTIVE cause `code`:
+    `E-GRAPH-PROVIDER` (binary/spawn failures), `E-GRAPH-STALE` (graph
+    behind HEAD or currency-unverifiable — the cause is named),
+    `E-GRAPH-ABSENT` (no store under `<repo>/.cppgraph/`). The remedy is
+    consumer-chosen: the anchored-write gate re-indexes (heavy), the
+    mid-verify failure retries first (a transient spawn beats a full
+    rebuild). E-GRAPH-ABSENT is SILENT on the observing surfaces (index
+    builds, facts, staleness — code anchors are simply `unknown`) and loud
+    ONLY at the write gate, which synthesizes the store-absent sentence and
+    keeps the unanchored escape hatch open.
+
+19. **Index rebuild at the source** — *settled 2026-11 (Phase 9 W2)*: the
+    freshness hint told the reader to restart the session and wait for the
+    hook — when the command that MADE the indexes stale was running right
+    there. After BOTH `--yes` exits of sync and after `gc --yes`, every
+    index keyed to the base whose four-axis `index_stale_reason` fires is
+    rebuilt in place (own scan, per-invocation 20 s budget checked before
+    each db, best-effort hint lines on failure, exit codes untouched). NOT
+    drop, NOT compact, NOT the MCP writes — their staleness stays the
+    W-IDX-STALE warning, whose remedy now leads with
+    `masora index <base-dir>` and whose owner line names BOTH owners (the
+    SessionStart hook and masora sync/gc).
+
 Non-blocking refinements recorded from the design review (not Phase 1 scope):
 computed-status presentation matrix (`current + suspect`, `stale + suspect`,
 `restored`, provider-`unknown`); canonical proof-query vocabulary with

@@ -20,6 +20,8 @@ from . import cppgraph, schema
 from .audit import STATEMENT_MAX
 from .checker import _parse_event_file, discover_event_files
 from .diagnostics import (
+    E_GRAPH_ABSENT,
+    E_GRAPH_PROVIDER,
     E_HISTORY_UNKNOWN,
     E_KEYED_LAYER,
     E_MCP_ALIASED,
@@ -27,7 +29,6 @@ from .diagnostics import (
     E_MCP_ANCHOR,
     E_MCP_ARGS,
     E_MCP_DRIFT,
-    E_MCP_GRAPH,
     E_MCP_HUMAN,
     E_MCP_REPLAY,
     E_MCP_UNKNOWN_ID,
@@ -208,28 +209,54 @@ def _require_head(repo_root: Path, kind: str) -> str:
     return head
 
 
-# The E-MCP-GRAPH remedy, shared by every refusal the graph raises: a
-# cppgraph re-index is the session owner's job, run through cppgraph's own
-# tooling (the SessionStart hook only rebuilds masora's own indexes — the
-# agent must never rerun it either way), and the running cppgraph MCP
-# server must be reloaded or the session keeps retrying the stale store.
+# The E-GRAPH-* remedy, shared by every refusal the stale/broken graph
+# raises: a cppgraph re-index is the session owner's job, run through
+# cppgraph's own tooling (the SessionStart hook only rebuilds masora's own
+# indexes — the agent must never rerun it either way), and the running
+# cppgraph MCP server must be reloaded or the session keeps retrying the
+# stale store.
 _GRAPH_REINDEX_REMEDY = (
     " — the session owner owns the cppgraph re-index (run through cppgraph's"
     " own tooling, never as the agent); reload the cppgraph MCP server"
     " (/mcp reload) so this session stops retrying the stale store"
 )
 
+# The mid-verify remedy (RETRY-FIRST, MASORA_DESIGN.md §12): a spawn that
+# broke between the registry probe and the per-identity fingerprint is
+# usually transient — the retry costs one spawn, the re-index a full build.
+_GRAPH_RETRY_REMEDY = (
+    " — retry the call first (a spawn that broke mid-verify is usually"
+    " transient); if it persists, the session owner owns the cppgraph"
+    " re-index (run through cppgraph's own tooling, never as the agent)"
+)
+
+# The synthesized store-absent sentence: with no store found under the
+# checkout the registry's reason is deliberately empty (the observing
+# surfaces stay silent), so the write gate states the absence itself.
+_GRAPH_ABSENT_SENTENCE = (
+    "no cppgraph graph store found under {root}/.cppgraph — the code"
+    " anchors have no graph to resolve against (re-index the checkout with"
+    " cppgraph, MASORA_DESIGN.md §5.2)"
+)
+
 
 def _open_registry(repo_root: Path) -> cppgraph.CppgraphRegistry:
-    """A graph registry serving fingerprints, or `E-MCP-GRAPH` (re-index, §5.2)."""
+    """A graph registry serving fingerprints, or the split E-GRAPH-* refusal
+    (§5.2, §12): the registry's exhaustive cause code raises —
+    E-GRAPH-PROVIDER (broken spawn), E-GRAPH-STALE (behind HEAD or
+    currency-unverifiable), E-GRAPH-ABSENT (no store, synthesized sentence)."""
     registry = cppgraph.cppgraph_registry(repo_root)
     if not registry.available:
-        reason = registry.reason or (
-            f"no cppgraph graph store found under {repo_root}/.cppgraph — re-index with cppgraph"
-            " (MASORA_DESIGN.md §5.2)"
-        )
+        if registry.code == E_GRAPH_ABSENT:
+            reason = _GRAPH_ABSENT_SENTENCE.format(root=repo_root)
+        else:
+            reason = registry.reason or (
+                f"the cppgraph graph provider is unavailable for {repo_root}"
+            )
         registry.close()
-        raise WriteError(Diag("error", E_MCP_GRAPH, f"{reason}{_GRAPH_REINDEX_REMEDY}"))
+        raise WriteError(
+            Diag("error", registry.code or E_GRAPH_PROVIDER, f"{reason}{_GRAPH_REINDEX_REMEDY}")
+        )
     return registry
 
 
@@ -757,15 +784,17 @@ def _tool_note(args: dict) -> str:
                 "note unanchored amendment: drift detection is lost one-way — this version"
                 " has no anchors to go stale (a later version may re-anchor)"
             )
-        # the index is never auto-built here (the hook owns freshness) — the
-        # staleness is stated, explain/history read the fresh fold
+        # the index is never auto-built here (rebuilds are owned by sync/gc
+        # and the hook) — the staleness is stated, explain/history read the
+        # fresh fold
         lines.append(
             Diag(
                 "warning",
                 W_IDX_STALE,
-                "a note was written after the build moment (filesystem freshness) — the"
-                " SessionStart hook owns index rebuilds; restart the session to rebuild;"
-                " explain/history read the fresh fold, never the index",
+                "a note was written after the build moment (filesystem freshness) — run"
+                " masora index <base-dir> to rebuild now; the SessionStart hook and"
+                " masora sync/gc own index rebuilds; explain/history read the fresh"
+                " fold, never the index",
             ).render()
         )
     return "\n".join(lines)
@@ -978,12 +1007,13 @@ def _fresh_anchor_evidence(
         except cppgraph.ProviderUnavailable as exc:
             # The spawn broke mid-verify (the probe succeeded): refusing on
             # E-MCP-DRIFT would misread unavailability as drift; the honest
-            # surface is the provider error (E-MCP-GRAPH, nothing written).
+            # surface is the provider error (E-GRAPH-PROVIDER, nothing
+            # written) with the RETRY-FIRST remedy.
             raise WriteError(
                 Diag(
                     "error",
-                    E_MCP_GRAPH,
-                    f"{exc} — verify/recheck refuse to guess{_GRAPH_REINDEX_REMEDY}",
+                    E_GRAPH_PROVIDER,
+                    f"{exc} — verify/recheck refuse to guess{_GRAPH_RETRY_REMEDY}",
                 )
             ) from None
         if current is None or snapshot is None:
@@ -1088,7 +1118,7 @@ def _resolve_read_context(args: dict) -> tuple[Path, Path]:
 
 
 def _ensure_index(base_dir: Path, repo: Path) -> Path:
-    """Auto-build when missing (staleness is never auto-rebuilt — the hook owns freshness)."""
+    """Auto-build when missing (staleness is never auto-rebuilt — rebuilds live in sync/gc and the hook)."""
     db = index_db_path(base_dir, repo)
     if not db.is_file():
         result = build_index(base_dir, repo)
@@ -1169,8 +1199,8 @@ def _tool_search(args: dict) -> str:
             Diag(
                 "warning",
                 W_IDX_STALE,
-                f"{stale_reason} — the SessionStart hook owns index rebuilds;"
-                " restart the session to rebuild",
+                f"{stale_reason} — run masora index <base-dir> to rebuild now; the"
+                " SessionStart hook and masora sync/gc own index rebuilds",
             ).render()
         )
     if hidden_dupes:
@@ -1579,9 +1609,10 @@ TOOLS = [
             " lineage (id != lineage, reason mandatory, born unverified) — omitted fields are"
             " inherited from the displayed version, restated fields replace them verbatim."
             " Code anchors are resolved"
-            " via the cppgraph provider and fingerprinted + snapshotted at write time; refuses a"
-            " graph behind HEAD (E-MCP-GRAPH), ambiguous or unknown anchor refs (E-MCP-ANCHOR,"
-            " nothing written)."
+            " via the cppgraph provider and fingerprinted + snapshotted at write time; refuses"
+            " a broken provider (E-GRAPH-PROVIDER), a graph behind HEAD or of unverifiable"
+            " currency (E-GRAPH-STALE) or an absent graph store (E-GRAPH-ABSENT), plus"
+            " ambiguous or unknown anchor refs (E-MCP-ANCHOR, nothing written)."
         ),
         "inputSchema": _schema(
             {
@@ -1924,7 +1955,8 @@ TOOLS = [
         "name": "search",
         "description": (
             "FTS query over the base index (MASORA_DESIGN.md §6.2); auto-builds a missing index,"
-            " surfaces W-IDX-STALE without rebuilding (the SessionStart hook owns freshness)."
+            " surfaces W-IDX-STALE without rebuilding (the SessionStart hook and masora sync/gc"
+            " own rebuilds)."
             " Default filter: the DISPLAYED version of each matching lineage (the newest for"
             " resolution-none lineages); the explicit any_version mode searches ALL ACTIVE"
             " versions — archaeology of off-train knowledge, each hit with its own context."

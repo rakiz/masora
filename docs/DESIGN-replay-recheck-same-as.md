@@ -185,7 +185,7 @@ behavior):**
   (review refinement): the verify proceeds and carries the existing explicit
   "proof not replayed" evidence line, as today. `unavailable` is
   near-unreachable (the fingerprint collection just before it already needs
-  the graph and refuses via `E-MCP-GRAPH`), and the two-step is the honest
+  the graph and refuses via the `E-GRAPH-*` codes), and the two-step is the honest
   record when it does happen. Refusing on *definitive* evidence and degrading
   on *absent/unsupported* evidence is the consistent split.
 - Semantic targets: unchanged — no replay, no refusal.

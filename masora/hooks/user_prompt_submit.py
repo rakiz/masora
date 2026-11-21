@@ -10,7 +10,8 @@ with their trust labels; nothing at all prints when nothing matches.
 The hint is injected on the session's FIRST prompt and again only when its
 content changed — the last injected hint's hash is kept per session_id
 (best-effort, failing open to injecting). Never builds the
-index (the SessionStart hook owns rebuilds), never fails a prompt. Every
+index (rebuilds live in the SessionStart hook and in masora sync/gc, which
+rebuild after their own mutations), never fails a prompt. Every
 failure is silent, exit 0 always.
 """
 

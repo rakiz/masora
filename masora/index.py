@@ -15,7 +15,7 @@ import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from urllib.parse import quote
 from uuid import uuid4
 
@@ -42,7 +42,7 @@ from .schema import EventRecord, validate_event
 from .sync import SyncError, _tombstone_pairs, git_env, run_git
 from .ulid import is_ulid
 
-SCHEMA_VERSION = "8"
+SCHEMA_VERSION = "9"
 
 DDL = """
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -58,7 +58,8 @@ CREATE TABLE lineages (
     unanchored INTEGER NOT NULL,
     off_version INTEGER NOT NULL,
     context_ordering TEXT NOT NULL,
-    alias_of TEXT
+    alias_of TEXT,
+    home TEXT
 );
 CREATE TABLE versions (
     version TEXT PRIMARY KEY,
@@ -693,6 +694,199 @@ def search_result_lines(hits: list[SearchHit]) -> list[str]:
     return lines
 
 
+# The list_stale row-predicate flags: each flag is a filter
+# WITHIN the listed population — it narrows, never widens (a flag can never
+# surface a row the unfiltered list would not show).
+STALE_FLAGS = (
+    "stale",
+    "restored",
+    "unknown",
+    "degraded",
+    "suspect",
+    "doubted",
+    "pending",
+    "unanchored",
+    "off-version",
+)
+
+
+@dataclass(frozen=True)
+class StaleRow:
+    """One indexed lineage as the list-stale surface reads it.
+
+    `home` is the founder file's parent directory AS RECORDED (filter-only —
+    never rendered); `head` is the displayed version's summary, truncated
+    like the search hit headers. `ordering` is the lineage's
+    `context_ordering` (`exact` | `degraded`).
+    """
+
+    lineage: str
+    displayed: str | None
+    resolution: str
+    verification: str
+    suspect: bool
+    doubted: bool
+    pending: bool
+    unknown: bool
+    unanchored: bool
+    off_version: bool
+    ordering: str
+    home: str | None
+    head: str
+
+
+def list_stale_rows(db: Path) -> list[StaleRow]:
+    """Every indexed lineage as a `StaleRow`, lineage order; raises
+    IndexingError for a missing/corrupt index (like the search readers)."""
+    conn = _open_index(db)
+    try:
+        rows = conn.execute(
+            "SELECT lineage, displayed, resolution, verification, suspect, doubted, pending,"
+            " unknown, unanchored, off_version, context_ordering, home FROM lineages"
+            " ORDER BY lineage"
+        ).fetchall()
+        heads: dict[str, str] = {}
+        for row in rows:
+            if row[1] is not None:
+                found = conn.execute(
+                    "SELECT summary FROM versions WHERE version = ?", (row[1],)
+                ).fetchone()
+                heads[row[0]] = found[0][:60] if found and found[0] else ""
+    finally:
+        conn.close()
+    return [
+        StaleRow(
+            lineage=row[0],
+            displayed=row[1],
+            resolution=row[2],
+            verification=row[3],
+            suspect=bool(row[4]),
+            doubted=bool(row[5]),
+            pending=bool(row[6]),
+            unknown=bool(row[7]),
+            unanchored=bool(row[8]),
+            off_version=bool(row[9]),
+            ordering=row[10],
+            home=row[11],
+            head=heads.get(row[0], ""),
+        )
+        for row in rows
+    ]
+
+
+def stale_omitted_line(omitted: int) -> str:
+    """The cap report appended when an explicit `limit` cut the list-stale
+    rows (SPEC: every cap is reported)."""
+    return f"... {omitted} more stale lineage(s) — raise --limit to list them"
+
+
+def _stale_flag_matches(row: StaleRow, flag: str) -> bool:
+    """The flag → row predicate (see `stale_result_lines` for the truth
+    table); an unrecognized flag matches nothing — fail-closed, though both
+    callers validate before reaching here."""
+    if flag == "degraded":
+        return row.ordering == "degraded"
+    if flag == "off-version":
+        return row.off_version
+    if flag in ("stale", "restored", "unknown"):
+        return row.resolution == flag
+    return {
+        "suspect": row.suspect,
+        "doubted": row.doubted,
+        "pending": row.pending,
+        "unanchored": row.unanchored,
+    }.get(flag, False)
+
+
+def stale_result_lines(
+    rows: list[StaleRow],
+    flag: str | None = None,
+    zone: str | None = None,
+    limit: int | None = None,
+) -> list[str]:
+    """The shared MCP/CLI list-stale rendering: the §12.16(f)/(g)
+    two-list body — `re-check (N):` and `not applicable here (N):` — with the
+    optional filters applied in a fixed order.
+
+    The population filter runs FIRST, unchanged: a lineage leaves only when
+    its resolution is current/none WITHOUT a degraded ordering — the no-arg
+    body is byte-identical to the unfiltered surface. Then the optional
+    `flag`, a ROW PREDICATE within that population (never widens): the truth
+    table is stale/restored/unknown → the resolution; degraded → the context
+    ordering (a degraded off-version row may surface in BOTH lists —
+    documented overlap); suspect/doubted/pending/unanchored → their boolean
+    column within the listed rows (a flag can never resurrect a
+    current-resolution row the unfiltered list skips); off-version → the
+    not-applicable list. Then the optional `zone`: a case-folded substring
+    against the home directory as recorded — full relpath or basename; rows
+    with no home never match. Finally the optional `limit` caps the RENDERED
+    rows (re-check rows first) and the omitted count is appended via
+    `stale_omitted_line`; absent, the lists are unlimited. The home column is
+    filter-only — never rendered.
+    """
+    population: list[StaleRow] = []
+    for row in rows:
+        if row.resolution in ("current", "none") and row.ordering != "degraded":
+            continue
+        population.append(row)
+    if flag is not None:
+        population = [row for row in population if _stale_flag_matches(row, flag)]
+    if zone is not None:
+        needle = zone.casefold()
+        population = [
+            row
+            for row in population
+            if row.home is not None
+            and (needle in row.home.casefold() or needle in PurePosixPath(row.home).name.casefold())
+        ]
+    if not population:
+        return ["no stale lineages"]
+    recheck: list[str] = []
+    not_applicable: list[str] = []
+    for row in population:
+        flags = (
+            ",".join(
+                name
+                for name, value in (
+                    ("suspect", row.suspect),
+                    ("doubted", row.doubted),
+                    ("pending", row.pending),
+                    ("unknown", row.unknown),
+                    ("unanchored", row.unanchored),
+                    ("off-version", row.off_version),
+                )
+                if value
+            )
+            or "-"
+        )
+        line = (
+            f"{row.lineage} [{row.resolution} {row.verification} flags: {flags}]"
+            f" {row.displayed or '-'} {row.head}".rstrip()
+        )
+        if row.ordering == "degraded":
+            line += " [context: degraded]"
+        if row.off_version:
+            not_applicable.append(line)
+        else:
+            recheck.append(line)
+    total = len(recheck) + len(not_applicable)
+    if limit is not None:
+        recheck = recheck[: max(limit, 0)]
+        not_applicable = not_applicable[: max(limit - len(recheck), 0)]
+    lines = []
+    if recheck:
+        lines.append(f"re-check ({len(recheck)}):")
+        lines.extend(recheck)
+    if not_applicable:
+        lines.append(f"not applicable here ({len(not_applicable)}):")
+        lines.extend(not_applicable)
+    if limit is not None:
+        omitted = total - len(recheck) - len(not_applicable)
+        if omitted:
+            lines.append(stale_omitted_line(omitted))
+    return lines
+
+
 def index_dir_for(base_dir: Path) -> Path:
     """The indexes directory of a base: `indexes/<base-dir-slug>-<path-hash>/`.
 
@@ -1068,10 +1262,51 @@ def _stored_meta(db: Path) -> dict[str, str]:
         return {}
 
 
+def index_rebuild_due(db: Path) -> bool:
+    """True when the auto-build surfaces should REBUILD this index: it is
+    missing, unreadable (no usable meta), or carries an OLDER schema version
+    (the index is disposable — a version bump is a rebuild, not a
+    migration). A NEWER stored schema is deliberately NOT rebuilt: an
+    auto-rebuild would ping-pong with the newer install (each masora
+    rewriting the other's index) — the caller's read then refuses it with
+    E-IDX-CORRUPT and the outdated-binary hint instead."""
+    if not db.is_file():
+        return True
+    stored = _stored_meta(db).get("schema_version")
+    if stored is None:
+        return True
+    try:
+        return int(stored) < int(SCHEMA_VERSION)
+    except ValueError:
+        return True
+
+
 # The source-side rebuild budget (W2c): a per-INVOCATION wall clock checked
 # BEFORE each db's build — never mid-build, so a started rebuild always
 # finishes (the index is disposable, a killed build would just be rebuilt).
 INDEX_REBUILD_BUDGET_S = 20.0
+
+
+def reusable_index(base_dir: Path) -> tuple[Path, Path] | None:
+    """An existing index built for THIS base against a real code repo.
+
+    When a tool call omits `repo_root`, the fallback repo is the base dir
+    itself — keying a SECOND index by the base directory and spending a
+    duplicate probe budget, when one keyed by the actual code checkout
+    already exists. This scans the base's index directory for a DB whose
+    meta names this base_path and a living repo_path; the first match wins
+    (one index per base × code repo). None when no such index exists — the
+    caller keeps the legacy (base-keyed) behavior.
+    """
+    base_path = str(base_dir.resolve())
+    for db in sorted(index_dir_for(base_dir).glob("*.db")):
+        meta = _stored_meta(db)
+        if meta.get("base_path") != base_path:
+            continue
+        repo_path = meta.get("repo_path") or ""
+        if repo_path and Path(repo_path).is_dir():
+            return db, Path(repo_path)
+    return None
 
 
 def _rebuild_indexes_for_base(
@@ -1083,7 +1318,7 @@ def _rebuild_indexes_for_base(
 
     Discovery is this module's OWN scan over `index_dir_for(base_dir)`
     filtered on the stored meta's `base_path` and a LIVING `repo_path` —
-    ALL matching dbs rebuild (unlike `_reusable_index`, which stops at the
+    ALL matching dbs rebuild (unlike `reusable_index`, which stops at the
     first). The trigger per db is `index_stale_reason` — the same four-axis
     predicate the read surfaces warn with. The budget is per invocation and
     checked BEFORE each db: an exhausted budget (or any per-db failure)
@@ -1374,8 +1609,26 @@ def _write_db(
         conn.executescript(DDL)
         for entry in entries:
             status = entry.status
+            # The lineage's home directory: the FOUNDER claim file's parent as
+            # recorded in the base tree (PurePosixPath(rel).parent, no slug
+            # rewrite), NULL on a founderless lineage. On a split lineage the
+            # founder's directory wins. Filter-only (the list-stale zone
+            # filter) — never rendered.
+            founder = next(
+                (
+                    pe
+                    for pe in entry.claims
+                    if pe.record.kind == "claim" and pe.record.id == status.lineage
+                ),
+                None,
+            )
+            home = (
+                PurePosixPath(founder.record.path).parent.as_posix()
+                if founder is not None
+                else None
+            )
             conn.execute(
-                "INSERT INTO lineages VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO lineages VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     status.lineage,
                     status.displayed,
@@ -1389,6 +1642,7 @@ def _write_db(
                     int(status.off_version),
                     entry.ordering,
                     status.alias_of,
+                    home,
                 ),
             )
             for claim in entry.claims:

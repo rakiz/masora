@@ -369,7 +369,7 @@ def test_index_v8_stamps_and_columns(base, repo, home):
     assert rows[1][1:] == (1, None, None, None, None, None, None)
     stored = db_rows(result.db_path, "SELECT value FROM meta WHERE key = 'schema_version'")
     assert stored == [(SCHEMA_VERSION,)]
-    assert SCHEMA_VERSION == "8"
+    assert SCHEMA_VERSION == "9"
 
 
 def test_keyed_filter_finds_layer2_entries(base, repo, home):

@@ -39,6 +39,7 @@ from .diagnostics import (
     W_DANGLING,
     W_REPLAY,
     W_SKEW,
+    W_WRITE_SCOPED,
     CheckFailure,
     Diag,
 )
@@ -640,17 +641,33 @@ def write_and_check(
         Path(tmp_name).unlink(missing_ok=True)
         raise
     extra = _post_check(base_dir, data, rel, pre)  # raises WriteError (unlink first)
-    return rel, _post_warnings(data, pre, extra)
+    return rel, _post_warnings(data, pre, extra, rel)
 
 
-def _post_warnings(data: dict, pre: CheckResult, extra: list[Diag]) -> list[Diag]:
+def _post_warnings(data: dict, pre: CheckResult, extra: list[Diag], written_rel: str) -> list[Diag]:
     """The warnings a full post-write check would report: the pre-check's
     (unchanged by one appended event) plus the new record's own reference
     warnings (W_DANGLING/W_SKEW). When the new event is a structural claim
     the pre-check's pass-level W_REPLAY is REPLACED — one warning per check
     run, carrying the total count (the pre's copy plus this one would stack
-    two W-REPLAY lines into the response for the same run)."""
-    warnings = list(pre.warnings) + extra
+    two W-REPLAY lines into the response for the same run).
+
+    The pre-check's warnings are SCOPED to the written file's directory
+    (Phase 9 W4): pathless/base-level warnings (W_REPLAY) and warnings whose
+    path shares the written file's PurePosixPath parent stay verbatim (one
+    new event cannot invalidate them there); warnings on OTHER directories
+    of the base are summarized into ONE W-WRITE-SCOPED diagnostic — a write
+    response answers for its own directory, `masora check` lists the others
+    in full; zero foreign warnings → no diagnostic."""
+    written_parent = PurePosixPath(written_rel).parent
+    scoped: list[Diag] = []
+    foreign = 0
+    for diag in pre.warnings:
+        if diag.path is None or PurePosixPath(diag.path).parent == written_parent:
+            scoped.append(diag)
+        else:
+            foreign += 1
+    warnings = scoped + extra
     if data.get("kind") == "claim" and data.get("class") == "structural":
         warnings = [d for d in warnings if d.code != W_REPLAY]
         total = pre.structural_count + 1
@@ -660,6 +677,15 @@ def _post_warnings(data: dict, pre: CheckResult, extra: list[Diag]) -> list[Diag
                 W_REPLAY,
                 f"proof replay not wired in standalone check: {total} structural claim(s)"
                 " not replayed, outcome unknown",
+            )
+        )
+    if foreign:
+        warnings.append(
+            Diag(
+                "warning",
+                W_WRITE_SCOPED,
+                f"{foreign} pre-existing warning(s) in other directories of this base —"
+                " masora check lists them",
             )
         )
     return warnings

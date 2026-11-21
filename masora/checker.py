@@ -55,6 +55,18 @@ ALLOWED_TARGET_KINDS = {
 # legitimate fact. The summary is deliberately NOT linted — it is the
 # injected one-liner derived from the statement, and the lint keeps to the
 # statement (documented scope, FORMAT.md §5.1).
+#
+# Backtick exemption (FORMAT.md §5.1): PAIRED `…` spans are exempt — the
+# statement is scanned after every matched span is blanked
+# (`re.sub(r"`[^`]*`", " ", statement)`); a normative word inside a verbatim
+# code span or quote is an identifier, not a recommendation. The exemption is
+# span-mechanical, deliberately without prose semantics: only the MATCHED
+# pairs are blanked — a backtick left unpaired (odd count) stays in the
+# scanned text together with everything after it, so a marker in that
+# remainder still fires; a markdown fence pairs like any other span (the
+# opening and closing fence are just span delimiters); blockquote markers and
+# smart quotes are NOT exempt — a quoted "should" still fires. The severity,
+# claim-class and layer conditions are untouched.
 NORMATIVE_STATEMENT_RE = re.compile(
     r"\bshould\b"
     r"|\bit would be better\b"
@@ -208,7 +220,10 @@ def check_base(base_dir: Path) -> CheckResult:
             and record.claim_class == "semantic"
             and record.layer != 2
             and record.statement is not None
-            and NORMATIVE_STATEMENT_RE.search(record.statement)
+            # Paired backtick spans are exempt (FORMAT.md §5.1): a normative
+            # word inside a verbatim code span or quote is an identifier,
+            # not a recommendation.
+            and NORMATIVE_STATEMENT_RE.search(re.sub(r"`[^`]*`", " ", record.statement))
         ):
             diags.append(
                 Diag(

@@ -46,19 +46,21 @@ from .frontmatter import load_frontmatter
 from .history import HistoryError, history_lineage
 from .index import (
     LAYER2_FILTER_FIELDS,
+    STALE_FLAGS,
     IndexingError,
-    _open_index,
-    _stored_meta,
     build_index,
     index_db_path,
-    index_dir_for,
+    index_rebuild_due,
     index_stale_reason,
+    list_stale_rows,
+    reusable_index,
     search_dedup_line,
     search_index_capped,
     search_layer2_capped,
     search_omitted_line,
     search_result_lines,
     search_symbol_capped,
+    stale_result_lines,
 )
 from .status import installed_version
 from .ulid import new_ulid
@@ -1229,43 +1231,30 @@ def _resolve_read_context(args: dict) -> tuple[Path, Path]:
 
 
 def _ensure_index(base_dir: Path, repo: Path) -> Path:
-    """Auto-build when missing (staleness is never auto-rebuilt — rebuilds live in sync/gc and the hook)."""
+    """Auto-build when missing or built by an OLDER schema version.
+
+    An old index is REBUILT here, not refused: the auto-build surfaces never
+    answer from an outdated-schema index and never hand the user E-IDX-CORRUPT
+    for one (the index is disposable; a version bump is a rebuild, not a
+    migration). A NEWER stored schema is NOT rebuilt — that would ping-pong
+    with the newer install — the read below refuses it with E-IDX-CORRUPT and
+    the outdated-binary hint. Mere staleness is never auto-rebuilt — rebuilds
+    live in sync/gc and the hook.
+    """
     db = index_db_path(base_dir, repo)
-    if not db.is_file():
+    if index_rebuild_due(db):
         result = build_index(base_dir, repo)
         if result.errors:
             raise WriteError(*result.errors)
     return db
 
 
-def _reusable_index(base_dir: Path) -> tuple[Path, Path] | None:
-    """An existing index built for THIS base against a real code repo (LOW sweep).
-
-    When a tool call omits `repo_root`, the fallback repo is the base dir
-    itself — keying a SECOND index by the base directory and spending a
-    duplicate probe budget, when one keyed by the actual code checkout
-    already exists. This scans the base's index directory for a DB whose
-    meta names this base_path and a living repo_path; the first match wins
-    (one index per base × code repo). None when no such index exists — the
-    caller keeps the legacy (base-keyed) behavior.
-    """
-    base_path = str(base_dir.resolve())
-    for db in sorted(index_dir_for(base_dir).glob("*.db")):
-        meta = _stored_meta(db)
-        if meta.get("base_path") != base_path:
-            continue
-        repo_path = meta.get("repo_path") or ""
-        if repo_path and Path(repo_path).is_dir():
-            return db, Path(repo_path)
-    return None
-
-
 def _read_index_context(args: dict) -> tuple[Path, Path]:
-    """(base_dir, repo, db) resolution for the read tools: an existing
+    """The (db, repo) resolution for the read tools: an existing
     code-repo-keyed index is reused when the call omitted repo_root."""
     base_dir, repo = _resolve_read_context(args)
     if _opt_str(args, "repo_root") is None:
-        reused = _reusable_index(base_dir)
+        reused = reusable_index(base_dir)
         if reused is not None:
             return reused[0], reused[1]
     db = _ensure_index(base_dir, repo)
@@ -1611,78 +1600,32 @@ def _tool_recheck(args: dict) -> str:
 
 
 def _tool_list_stale(args: dict) -> str:
-    db, _repo = _read_index_context(args)
-    conn = _open_index(db)
-    try:
-        rows = conn.execute(
-            "SELECT lineage, displayed, resolution, verification, suspect, doubted, pending,"
-            " unknown, unanchored, off_version, context_ordering FROM lineages ORDER BY lineage"
-        ).fetchall()
-        heads = {}
-        for row in rows:
-            if row[1] is not None:
-                found = conn.execute(
-                    "SELECT summary FROM versions WHERE version = ?", (row[1],)
-                ).fetchone()
-                heads[row[0]] = found[0][:60] if found and found[0] else ""
-    finally:
-        conn.close()
-    # §12.16(f)/(g): the split — off-version lineages leave the re-check list
-    # for the separate "not applicable here" list (their knowledge lives on
-    # another version line: true elsewhere, not actionable here). off_version
-    # wins over degraded when both fire.
-    recheck: list[str] = []
-    not_applicable: list[str] = []
-    for row in rows:
-        (
-            lineage,
-            displayed,
-            resolution,
-            verification,
-            suspect,
-            doubted,
-            pending,
-            unknown,
-            unanchored,
-            off_version,
-            ordering,
-        ) = row
-        if resolution in ("current", "none") and ordering != "degraded":
-            continue
-        flags = (
-            ",".join(
-                name
-                for name, value in (
-                    ("suspect", suspect),
-                    ("doubted", doubted),
-                    ("pending", pending),
-                    ("unknown", unknown),
-                    ("unanchored", unanchored),
-                    ("off-version", off_version),
-                )
-                if value
+    flag = args.get("flag")
+    if flag is not None and (not isinstance(flag, str) or flag not in STALE_FLAGS):
+        raise WriteError(
+            Diag(
+                "error",
+                E_MCP_ARGS,
+                f"argument 'flag' must be one of {sorted(STALE_FLAGS)}, got {flag!r}",
             )
-            or "-"
         )
-        line = (
-            f"{lineage} [{resolution} {verification} flags: {flags}] {displayed or '-'}"
-            f" {heads.get(lineage, '')}".rstrip()
-        )
-        if ordering == "degraded":
-            line += " [context: degraded]"
-        if off_version:
-            not_applicable.append(line)
-        else:
-            recheck.append(line)
-    if not recheck and not not_applicable:
-        return "no stale lineages"
+    zone = _opt_str(args, "zone")
+    limit = _opt_int(args, "limit")
+    base_dir, _ = _resolve_read_context(args)
+    db, repo = _read_index_context(args)
     lines = []
-    if recheck:
-        lines.append(f"re-check ({len(recheck)}):")
-        lines.extend(recheck)
-    if not_applicable:
-        lines.append(f"not applicable here ({len(not_applicable)}):")
-        lines.extend(not_applicable)
+    stale_reason = index_stale_reason(db, base_dir, repo)
+    if stale_reason is not None:
+        lines.append(
+            Diag(
+                "warning",
+                W_IDX_STALE,
+                f"{stale_reason} — run masora index <base-dir> to rebuild now; the"
+                " SessionStart hook and masora sync/gc own index rebuilds",
+            ).render()
+        )
+    rows = list_stale_rows(db)
+    lines.extend(stale_result_lines(rows, flag=flag, zone=zone, limit=limit))
     return "\n".join(lines)
 
 
@@ -2127,11 +2070,25 @@ TOOLS = [
     {
         "name": "list_stale",
         "description": (
-            "Two labeled lists from the index (auto-built when missing): the re-check list —"
-            " stale, restored or unknown lineages, plus lineages whose context ordering is"
-            " degraded (versions worth re-verifying on this checkout) — and the separate 'not"
-            " applicable here' list of off-version lineages (the knowledge lives on another"
-            " version line — true elsewhere, not actionable here)."
+            "Two labeled lists from the index (auto-built when missing or built by an older"
+            " schema version): the re-check list — stale, restored or unknown lineages, plus"
+            " lineages whose context ordering is degraded (versions worth re-verifying on"
+            " this checkout) — and the separate 'not applicable here' list of off-version"
+            " lineages (the knowledge lives on another version line — true elsewhere, not"
+            " actionable here). The optional filters NARROW today's population, never widen"
+            " it: flag selects rows BY STATUS within the listed population —"
+            " stale/restored/unknown match the resolution; degraded matches the context"
+            " ordering (a degraded off-version row may surface in BOTH lists — documented"
+            " overlap); suspect/doubted/pending/unanchored match their boolean column;"
+            " off-version the not-applicable list. A flag can never surface a row the"
+            " unfiltered list would not show (a current-resolution row never appears). zone"
+            " is a case-folded substring filter against a lineage's home directory (the"
+            " founder file's parent in the base tree, AS RECORDED — matched against the"
+            " full path or the basename; lineages with no founder have no home and never"
+            " match). limit caps the rendered rows (re-check rows first) and reports the"
+            " omitted count; absent, the lists are unlimited. The result carries W-IDX-STALE"
+            " when the index is behind the state it describes. The home directory is a"
+            " filter only — never rendered."
         ),
         "inputSchema": _schema(
             {
@@ -2139,6 +2096,35 @@ TOOLS = [
                 "repo_root": _str(
                     description="path to the code repo the index is keyed on (default: the base dir)"
                 ),
+                "flag": {
+                    "type": "string",
+                    "enum": [
+                        "stale",
+                        "restored",
+                        "unknown",
+                        "degraded",
+                        "suspect",
+                        "doubted",
+                        "pending",
+                        "unanchored",
+                        "off-version",
+                    ],
+                    "description": "row predicate WITHIN the listed population (narrows, never"
+                    " widens): stale|restored|unknown = the resolution; degraded = the context"
+                    " ordering (may match BOTH lists); suspect|doubted|pending|unanchored = the"
+                    " boolean column; off-version = the not-applicable list",
+                },
+                "zone": _str(
+                    description="case-folded substring filter over the lineages' home directory"
+                    " (the founder file's parent as recorded — full path or basename); rows"
+                    " with no home never match"
+                ),
+                "limit": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "cap the rendered rows (re-check rows first); the omitted"
+                    " count is reported; absent = unlimited",
+                },
             },
             [],
         ),

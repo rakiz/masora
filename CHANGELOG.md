@@ -10,6 +10,48 @@
 
 ### Added
 
+- **`masora list-stale <base-dir> [--repo] [--flag] [--zone] [--limit]` +
+  filterable `list_stale` MCP tool** — the stale/suspect lists gain the
+  filters the rollout reports asked for: `flag` is a ROW PREDICATE within
+  the tool's listed population (never widens it — `stale`/`restored`/
+  `unknown` by resolution, `degraded` by context ordering — it may match
+  rows in both lists, `suspect`/`doubted`/`pending`/`unanchored` by their
+  columns, `off-version` the not-applicable list), `zone` a case-folded
+  substring against the lineage's home directory (a new `home` index
+  column: the founder file's parent AS RECORDED — founderless NULL,
+  split lineages founder-dir-wins, filter-only, never rendered), `limit`
+  absent = unlimited (byte-identical list body), present = cap + a
+  reported omission line. MCP and CLI share one renderer (zero drift); an
+  old-index schema bump rebuilds transparently at the read surfaces (an
+  index built by a NEWER masora refuses with the outdated-binary hint —
+  no rebuild ping-pong); MCP `list_stale` gains the `W-IDX-STALE` header
+  line. (`masora/index.py`, `masora/mcp.py`, `masora/cli.py`, tests/.)
+
+### Changed
+
+- **`W-CLAIM-NORMATIVE` exempts inline backtick spans (FORMAT.md §5.1
+  amended — owner ruling)**: the normative-language lint scans the
+  statement with every MATCHED backtick pair blanked — a verbatim doc
+  quote inside `` `…` `` no longer fires ("should" in a citation, the
+  reported escape-less case); an unpaired backtick stays in the scanned
+  text with everything after it; fences pair like any span; blockquotes
+  and smart quotes are NOT exempt. The lint's severity, claim-class and
+  layer conditions are untouched.
+- **MCP write responses scope pre-existing warnings (`W-WRITE-SCOPED`)**:
+  a note/verify/refute/unrefute/recheck response keeps the written
+  event's own warnings, the base-level (pathless) warnings and the written
+  lineage's own directory warnings — foreign per-claim warnings
+  (e.g. other lineages' `W-CLAIM-NORMATIVE`) collapse into ONE line:
+  "N pre-existing warning(s) in other directories of this base — masora
+  check lists them" (never silent). `masora check`, sync PR bodies, gc and
+  exit codes are unchanged — display scoping only, at the write surface
+  that trained agents to ignore warnings.
+- **The four `E-TOMBSTONED` remedy texts verified** to name their actual
+  fix (pinned per site in a test) — the rollout report's "the error did
+  not name the remedy" was the pre-W2 deadlock, already fixed there.
+
+### Added
+
 - **Duplicate candidates at `note` time** — the response of every `note`
   (founder and amendment) may end with up to 3 `candidate` lines plus a
   `W-DUP-CANDIDATES` warning naming the near-matching existing lineages and

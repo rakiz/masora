@@ -33,18 +33,24 @@ from masora.cppgraph import cppgraph_registry
 from masora.diagnostics import E_IDX_CORRUPT
 from masora.fold import Event
 from masora.index import (
+    SCHEMA_VERSION,
     SEARCH_CAP,
     IndexingError,
+    StaleRow,
     build_index,
     file_fingerprint_provider,
     index_db_path,
     index_dir_for,
+    index_rebuild_due,
     index_stale,
     index_stale_reason,
+    list_stale_rows,
     search_index,
     search_index_capped,
     search_symbol,
     search_symbol_capped,
+    stale_omitted_line,
+    stale_result_lines,
 )
 from masora.resolve import AnchorData, VersionData, resolve_lineage
 from masora.sync import git_env
@@ -1508,3 +1514,265 @@ def test_code_graph_absent_store_is_silent_on_the_index_surface(base, home, tmp_
     assert result.errors == []
     assert result.warnings == []
     assert db_rows(result.db_path, "SELECT resolution FROM lineages") == [("unknown",)]
+
+
+# --- list_stale (Phase 9 W4): home column, shared rendering, CLI ----------
+
+
+def stale_row(
+    lineage: str, resolution="stale", ordering="exact", home="2026-09/x", **flags_
+) -> StaleRow:
+    return StaleRow(
+        lineage=lineage,
+        displayed=None,
+        resolution=resolution,
+        verification="unverified",
+        suspect=flags_.get("suspect", False),
+        doubted=flags_.get("doubted", False),
+        pending=flags_.get("pending", False),
+        unknown=flags_.get("unknown", False),
+        unanchored=flags_.get("unanchored", False),
+        off_version=flags_.get("off_version", False),
+        ordering=ordering,
+        home=home,
+        head="",
+    )
+
+
+def test_home_column_records_the_founder_dir_as_recorded(base, repo, home):
+    write_event(base, CLAIM_REL, make_claim(ULID_L1))
+    result = build_index(base, repo)
+    assert db_rows(result.db_path, "SELECT home FROM lineages") == [("2026-09/x",)]
+
+
+def test_home_column_null_on_a_founderless_lineage(base, repo, home):
+    write_event(base, V2_REL, make_claim(ULID_V2A, ULID_L1, reason="no founder around"))
+    result = build_index(base, repo)
+    assert result.errors == []
+    assert db_rows(result.db_path, "SELECT home FROM lineages") == [(None,)]
+
+
+def test_home_column_split_takes_the_founders_dir(base, repo, home):
+    write_event(base, CLAIM_REL, make_claim(ULID_L1))
+    write_event(
+        base, "2026-10/y/" + ULID_V1A + ".verify.md", make_verify(ULID_V1A, ULID_L1, ULID_L1)
+    )
+    result = build_index(base, repo)
+    assert db_rows(result.db_path, "SELECT home FROM lineages") == [("2026-09/x",)]
+
+
+def test_list_stale_rows_round_trips_home_and_head(base, repo, home):
+    write_event(base, CLAIM_REL, make_claim(ULID_L1, summary="The shard key rotates"))
+    result = build_index(base, repo)
+    rows = list_stale_rows(result.db_path)
+    assert len(rows) == 1
+    assert rows[0].lineage == ULID_L1
+    assert rows[0].home == "2026-09/x"
+    assert rows[0].head == "The shard key rotates"
+
+
+def test_stale_result_lines_no_arg_body_is_the_legacy_rendering():
+    """Byte-identity: with no flag/zone/limit the shared renderer produces
+    exactly the legacy two-list body — same population rule, same lines."""
+    rows = [
+        stale_row("01ASTALE", ordering="degraded"),
+        stale_row("01B", resolution="current", ordering="degraded", off_version=True),
+        stale_row("01C", resolution="current"),  # skipped: current, not degraded
+    ]
+    assert stale_result_lines(rows) == [
+        "re-check (1):",
+        "01ASTALE [stale unverified flags: -] - [context: degraded]",
+        "not applicable here (1):",
+        "01B [current unverified flags: off-version] - [context: degraded]",
+    ]
+    assert stale_result_lines([]) == ["no stale lineages"]
+
+
+def test_stale_flag_truth_table_resolutions():
+    rows = [
+        stale_row("01ASTALE"),
+        stale_row("01AREST", resolution="restored"),
+        stale_row("01AUNK", resolution="unknown"),
+        stale_row("01ACUR", resolution="current"),
+    ]
+    for flag, lineage in (("stale", "01ASTALE"), ("restored", "01AREST"), ("unknown", "01AUNK")):
+        out = stale_result_lines(rows, flag=flag)
+        assert out == ["re-check (1):", f"{lineage} [{flag} unverified flags: -] -"], flag
+
+
+def test_stale_flag_truth_table_boolean_columns():
+    rows = [
+        stale_row("01ASUS", suspect=True),
+        stale_row("01ADOU", doubted=True),
+        stale_row("01APEN", pending=True),
+        stale_row("01AUNA", unanchored=True),
+    ]
+    for flag, lineage in (
+        ("suspect", "01ASUS"),
+        ("doubted", "01ADOU"),
+        ("pending", "01APEN"),
+        ("unanchored", "01AUNA"),
+    ):
+        out = stale_result_lines(rows, flag=flag)
+        assert out == ["re-check (1):", f"{lineage} [stale unverified flags: {flag}] -"], flag
+
+
+def test_stale_flag_degraded_may_match_both_lists():
+    rows = [
+        stale_row("01ADGR", ordering="degraded"),
+        stale_row("01ADGO", resolution="current", ordering="degraded", off_version=True),
+    ]
+    out = stale_result_lines(rows, flag="degraded")
+    assert out == [
+        "re-check (1):",
+        "01ADGR [stale unverified flags: -] - [context: degraded]",
+        "not applicable here (1):",
+        "01ADGO [current unverified flags: off-version] - [context: degraded]",
+    ]
+
+
+def test_stale_flag_never_surfaces_a_current_resolution_only_row():
+    """A suspect current-resolution row the unfiltered list SKIPS (no
+    degraded ordering) is never resurrected by flag=suspect — the flag is a
+    predicate WITHIN the listed population."""
+    listed = stale_row("01ACD", resolution="current", ordering="degraded", suspect=True)
+    hidden = stale_row("01ACE", resolution="current", suspect=True)
+    out = stale_result_lines([hidden, listed], flag="suspect")
+    assert out == [
+        "re-check (1):",
+        "01ACD [current unverified flags: suspect] - [context: degraded]",
+    ]
+
+
+def test_stale_flag_off_version_targets_the_not_applicable_list():
+    rows = [stale_row("01AST"), stale_row("01AOFF", off_version=True)]
+    out = stale_result_lines(rows, flag="off-version")
+    assert out == ["not applicable here (1):", "01AOFF [stale unverified flags: off-version] -"]
+
+
+def test_stale_zone_matches_full_path_and_basename_case_folded():
+    rows = [
+        stale_row("01A", home="2026-09/bring-up-order-01A"),
+        stale_row("01B", home="2026-10/other-01B"),
+        stale_row("01C", home=None),
+    ]
+    by_basename = stale_result_lines(rows, zone="BRING-UP")
+    assert "01A" in "\n".join(by_basename)
+    assert "01B" not in "\n".join(by_basename)
+    assert "01C" not in "\n".join(by_basename)
+    by_path = stale_result_lines(rows, zone="2026-10")
+    assert "01B" in "\n".join(by_path)
+    assert "01A" not in "\n".join(by_path)
+    assert stale_result_lines(rows, zone="nomatch") == ["no stale lineages"]
+
+
+def test_stale_limit_absent_is_unlimited_and_present_caps_with_report():
+    rows = [stale_row(f"01A{i:02d}") for i in range(3)]
+    uncapped = stale_result_lines(rows)
+    assert len(uncapped) == 4
+    assert not any("more stale" in line for line in uncapped)
+    capped = stale_result_lines(rows, limit=1)
+    assert capped == [
+        "re-check (1):",
+        "01A00 [stale unverified flags: -] -",
+        stale_omitted_line(2),
+    ]
+    over = stale_result_lines(rows, limit=10)
+    assert not any("more stale" in line for line in over)
+
+
+def test_index_rebuild_due_predicate(base, repo, home):
+    db = index_db_path(base, repo)
+    assert index_rebuild_due(db)  # missing
+    write_event(base, CLAIM_REL, make_claim(ULID_L1))
+    assert build_index(base, repo).errors == []
+    assert not index_rebuild_due(db)  # current
+    for stored_version, due in (("1", True), (SCHEMA_VERSION, False), ("999", False)):
+        conn = sqlite3.connect(db)
+        try:
+            conn.execute(
+                "UPDATE meta SET value = ? WHERE key = 'schema_version'", (stored_version,)
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        assert index_rebuild_due(db) is due, stored_version
+
+
+def test_cli_list_stale_newer_schema_refuses_instead_of_rebuilding(base, repo, home, capsys):
+    """A NEWER stored schema is never auto-rebuilt (an older masora rewriting
+    a newer install's index would ping-pong): the refusal path keeps the
+    E-IDX-CORRUPT outdated-binary hint."""
+    write_event(base, CLAIM_REL, make_claim(ULID_L1))
+    assert build_index(base, repo).errors == []
+    db = index_db_path(base, repo)
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute("UPDATE meta SET value = '999' WHERE key = 'schema_version'")
+        conn.commit()
+    finally:
+        conn.close()
+    code = main(["list-stale", str(base), "--repo", str(repo)])
+    out = capsys.readouterr().out
+    assert code == 1
+    assert "E-IDX-CORRUPT" in out
+    assert "outdated masora binary" in out
+
+
+def test_cli_list_stale_gate_refuses_a_non_base(base, repo, home, capsys):
+    stranger = base.parent / "stranger"
+    stranger.mkdir()
+    code = main(["list-stale", str(stranger)])
+    out = capsys.readouterr().out
+    assert code == 1
+    assert "E-NOT-A-BASE" in out
+
+
+def test_cli_list_stale_without_repo_reuses_an_existing_index(
+    base, repo, home, monkeypatch, capsys
+):
+    write_event(base, CLAIM_REL, make_claim(ULID_L1))
+    assert build_index(base, repo).errors == []
+    monkeypatch.chdir(base.parent)  # NOT the --repo dir: the fallback must find the index
+    code = main(["list-stale", str(base)])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert ULID_L1 in out
+    assert "re-check (1):" in out
+
+
+def test_cli_list_stale_auto_builds_on_missing_index(base, repo, home, capsys):
+    write_event(base, CLAIM_REL, make_claim(ULID_L1))
+    code = main(["list-stale", str(base), "--repo", str(repo)])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert index_db_path(base, repo).is_file()
+    assert ULID_L1 in out
+
+
+def test_cli_list_stale_rebuilds_on_schema_mismatch(base, repo, home, capsys):
+    write_event(base, CLAIM_REL, make_claim(ULID_L1))
+    assert build_index(base, repo).errors == []
+    db = index_db_path(base, repo)
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute("UPDATE meta SET value = '1' WHERE key = 'schema_version'")
+        conn.commit()
+    finally:
+        conn.close()
+    code = main(["list-stale", str(base), "--repo", str(repo)])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "E-IDX-CORRUPT" not in out
+    assert ULID_L1 in out
+    assert db_rows(db, "SELECT value FROM meta WHERE key = 'schema_version'") == [(SCHEMA_VERSION,)]
+
+
+def test_cli_list_stale_limit_reports_the_omission(base, repo, home, capsys):
+    write_event(base, CLAIM_REL, make_claim(ULID_L1))
+    write_event(base, L2_REL, make_claim(ULID_L2))
+    code = main(["list-stale", str(base), "--repo", str(repo), "--limit", "1"])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "re-check (1):" in out
+    assert stale_omitted_line(1) in out

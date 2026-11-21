@@ -287,7 +287,7 @@ def test_index_stores_alias_of_and_bumps_schema(base, tmp_path):
     finally:
         conn.close()
     assert rows == {L_DUP: L_CAN, L_CAN: None}
-    assert schema_version == "8"
+    assert schema_version == "9"
 
 
 # --- search: aliased lineages hidden with the deduplicated count ------------

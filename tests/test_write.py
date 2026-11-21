@@ -4,9 +4,11 @@ atomic event write and the credential guard."""
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 from helpers import (
@@ -23,6 +25,7 @@ from helpers import (
 )
 
 from masora.checker import check_base
+from masora.diagnostics import Diag
 from masora.frontmatter import load_frontmatter
 from masora.sync import git_env
 from masora.write import (
@@ -517,3 +520,97 @@ def test_amendment_write_joins_the_lineage_directory_and_passes_the_post_check(b
     assert rel.startswith(founder_rel.rsplit("/", 1)[0] + "/")
     assert rel.endswith(f"/{ULID_V1A}.claim.md")
     assert check_base(base).errors == []
+
+
+# --- Phase 9 W4: warning scoping + the E-TOMBSTONED remedy pins ------------
+
+
+def test_post_warnings_summarizes_foreign_directory_warnings():
+    """The scoping matrix: pathless/base-level warnings and same-directory
+    warnings pass through verbatim; foreign-directory warnings are summarized
+    into ONE W-WRITE-SCOPED diagnostic."""
+    from masora.checker import CheckResult
+    from masora.diagnostics import W_DANGLING, W_REPLAY, W_SKEW, W_WRITE_SCOPED
+    from masora.write import _post_warnings
+
+    pre = CheckResult(
+        diags=[
+            Diag("warning", W_REPLAY, "pass-level"),  # pathless → kept
+            Diag("warning", W_DANGLING, "foreign", "2026-01/a/x.verify.md"),  # foreign
+            Diag("warning", W_SKEW, "same", "2026-01/b/y.claim.md"),  # same parent → kept
+        ],
+        envelopes=[],
+        file_count=0,
+        lineage_count=0,
+    )
+    out = _post_warnings({"kind": "claim"}, pre, [], "2026-01/b/z.claim.md")
+    codes = [d.code for d in out]
+    assert codes.count(W_WRITE_SCOPED) == 1
+    assert W_REPLAY in codes and W_SKEW in codes
+    assert W_DANGLING not in codes
+    scoped = next(d for d in out if d.code == W_WRITE_SCOPED)
+    assert "1 pre-existing warning(s) in other directories of this base" in scoped.render()
+    assert scoped.path is None
+
+
+def test_post_warnings_no_foreign_warnings_no_scoping_diag():
+    from masora.checker import CheckResult
+    from masora.diagnostics import W_REPLAY, W_SKEW, W_WRITE_SCOPED
+    from masora.write import _post_warnings
+
+    pre = CheckResult(
+        diags=[
+            Diag("warning", W_REPLAY, "pass-level"),
+            Diag("warning", W_SKEW, "same", "2026-01/b/y.claim.md"),
+        ],
+        envelopes=[],
+        file_count=0,
+        lineage_count=0,
+    )
+    out = _post_warnings({"kind": "claim"}, pre, [], "2026-01/b/z.claim.md")
+    assert all(d.code != W_WRITE_SCOPED for d in out)
+
+
+def test_write_response_scopes_foreign_directory_warnings(base):
+    """End-to-end threading: a pre-existing W-DANGLING on another directory's
+    verify rides the response as ONE W-WRITE-SCOPED line, never verbatim; a
+    write into the SAME directory keeps it verbatim (n=0 → no diag)."""
+    from masora.diagnostics import W_DANGLING, W_WRITE_SCOPED
+
+    home = f"2026-01/base-{ULID_L1}"  # the dir name carries the lineage ULID
+    write_event(base, f"{home}/{ULID_L1}.claim.md", make_claim(ULID_L1))
+    write_event(
+        base,
+        f"{home}/{ULID_V1A}.verify.md",
+        make_verify(ULID_V1A, ULID_L1, "01J8Z3K0000000000000000009"),
+    )
+    _foreign_rel, warnings = write_and_check(
+        base,
+        make_claim(ULID_L2),  # lands in its own directory
+    )
+    assert not any(d.code == W_DANGLING for d in warnings)
+    scoped = [d for d in warnings if d.code == W_WRITE_SCOPED]
+    assert len(scoped) == 1
+    # TWO foreign warnings (the dangling target and its clock-skew twin)
+    # summarize into ONE line
+    assert "2 pre-existing warning(s)" in scoped[0].render()
+
+    _same_rel, warnings = write_and_check(
+        base, make_verify("01J8Z3K0000000000000000002", ULID_L1, "01J8Z3K0000000000000000009")
+    )
+    assert _same_rel.startswith(f"{home}/")
+    assert not any(d.code == W_WRITE_SCOPED for d in warnings)
+    assert any(d.code == W_DANGLING for d in warnings)
+
+
+def test_e_tombstoned_sites_name_their_remedy():
+    """Phase 9 W4(c), verification-only: each of the four E-TOMBSTONED sites
+    (checker / write / mcp / sync) names its remedy — the substring is pinned
+    here so a rewording cannot silently drop the course of action."""
+    remedy = "recordthecorrectionasaNEWlineage"
+    for module in ("masora/checker.py", "masora/write.py", "masora/mcp.py", "masora/sync.py"):
+        source = (Path(__file__).resolve().parents[1] / module).read_text(encoding="utf-8")
+        # whitespace- AND quote-stripped: the message may be wrapped across
+        # the adjacent string literals of one Python expression
+        flat = re.sub(r'[\s"]', "", source)
+        assert remedy in flat, f"{module} lost its E-TOMBSTONED remedy"

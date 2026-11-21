@@ -53,7 +53,14 @@ The `masora` MCP server (`masora mcp`) exposes twelve tools:
   release lines. Refuted versions are never searched.
 - `list_stale` — two lists: the re-check list (`stale`/`restored`/`unknown`,
   plus `degraded` context ordering) and a "not applicable here" list
-  (`off-version`: the knowledge lives on another version line).
+  (`off-version`: the knowledge lives on another version line). The optional
+  `flag` (one of `stale`/`restored`/`unknown`/`degraded`/`suspect`/
+  `doubted`/`pending`/`unanchored`/`off-version`), `zone` (case-folded
+  substring on the home directory) and `limit` NARROW the lists — they never
+  widen them; an explicit `limit` reports the omitted count. The identical
+  listing is the CLI command
+  `masora list-stale <base-dir> [--repo] [--flag] [--zone] [--limit]`
+  (no MCP truncation — prefer it when the lists grow large).
 - `explain` — the complete story of ONE lineage, statuses included: the
   fresh fold, the effective version, the event chain and the active
   verify's evidence.

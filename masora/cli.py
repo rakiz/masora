@@ -25,16 +25,21 @@ from .gc import run as run_gc
 from .history import HistoryError, history_lineage
 from .hook import run as run_hook
 from .index import (
+    STALE_FLAGS,
     IndexingError,
     build_index,
     index_db_path,
+    index_rebuild_due,
     index_stale_reason,
+    list_stale_rows,
+    reusable_index,
     search_dedup_line,
     search_index_capped,
     search_layer2_capped,
     search_omitted_line,
     search_result_lines,
     search_symbol_capped,
+    stale_result_lines,
 )
 from .init import run as run_init
 from .mcp import PROTOCOL_VERSION, _tool_recheck
@@ -60,6 +65,7 @@ BASE_COMMANDS = (
     "compact",
     "index",
     "search",
+    "list-stale",
     "explain",
     "history",
     "recheck",
@@ -489,6 +495,59 @@ def main(argv: list[str] | None = None) -> int:
             metavar="VALUE",
             help=f"layer-2 equality filter on {field_name.removeprefix('layer2_').replace('_', '-')} (implies --layer2)",
         )
+    list_stale = sub.add_parser(
+        "list-stale",
+        help="list the stale/restored/unknown, degraded and off-version lineages from the index",
+        description="Exit codes: 0 listed (or nothing to list), 1 errors (a non-base root"
+        " E-NOT-A-BASE, a broken base's own errors). The full CLI variant of the MCP"
+        " list_stale tool — same shared rendering, zero drift: the two labeled lists"
+        " (§12.16(f)/(g)) — re-check (stale/restored/unknown plus degraded context"
+        " ordering) and 'not applicable here' (off-version) — narrowed by --flag (a row"
+        " predicate within the listed population, never a widening) and --zone"
+        " (case-folded substring on the founder home directory), capped only by an"
+        " explicit --limit (the omitted count is reported; absent, the lists are"
+        " unlimited). A missing or older-schema index is auto-built; a merely stale index"
+        " warns W-IDX-STALE and lists anyway.",
+    )
+    list_stale.add_argument(
+        "base_dir",
+        type=Path,
+        nargs="?",
+        default=None,
+        help="path to the Masora base directory (omitted: resolved from the checkout's"
+        " masora configuration — mappings on the normalized origin remote, then default_base)",
+    )
+    list_stale.add_argument(
+        "--repo",
+        type=Path,
+        default=None,
+        help="path to the code repo the index is keyed on (omitted: an existing index for"
+        " this base is reused, else the current directory)",
+    )
+    list_stale.add_argument(
+        "--flag",
+        choices=list(STALE_FLAGS),
+        default=None,
+        help="row predicate within the listed population (narrows, never widens):"
+        " stale|restored|unknown = the resolution; degraded = the context ordering (may"
+        " match BOTH lists); suspect|doubted|pending|unanchored = the boolean column;"
+        " off-version = the not-applicable list",
+    )
+    list_stale.add_argument(
+        "--zone",
+        default=None,
+        metavar="SUBSTRING",
+        help="case-folded substring filter over the lineages' home directory (the founder"
+        " file's parent as recorded — full path or basename); rows with no home never match",
+    )
+    list_stale.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        metavar="N",
+        help="cap the rendered rows (re-check rows first); the omitted count is reported;"
+        " absent = unlimited",
+    )
     explain = sub.add_parser(
         "explain",
         help="the complete story of ONE lineage, statuses included (fresh fold, never the index)",
@@ -778,6 +837,8 @@ def main(argv: list[str] | None = None) -> int:
             args.symbol,
             layer2=_layer2_filters(args),
         )
+    if args.command == "list-stale":
+        return _run_list_stale(args.base_dir, args.repo, args.flag, args.zone, args.limit)
     if args.command == "explain":
         return _run_explain(args.base_dir, args.lineage_id, args.repo)
     if args.command == "history":
@@ -1030,6 +1091,58 @@ def _run_search(
     omitted = total - len(hits)
     if omitted:
         print(search_omitted_line(omitted, symbol if symbol is not None else query or ""))
+    return 0
+
+
+def _run_list_stale(
+    base_dir: Path,
+    repo: Path | None,
+    flag: str | None,
+    zone: str | None,
+    limit: int | None,
+) -> int:
+    print(f"masora list-stale {base_dir}")
+    if not base_dir.is_dir():
+        print(f"masora list-stale: base directory does not exist: {base_dir}", file=sys.stderr)
+        return 1
+    if repo is None:
+        # Omitted --repo: reuse an existing code-repo-keyed index for this
+        # base (no duplicate base-keyed index, no second probe budget — the
+        # MCP _read_index_context precedent), else default to the cwd.
+        reused = reusable_index(base_dir)
+        if reused is not None:
+            repo = reused[1]
+        else:
+            repo = Path.cwd()
+    db = index_db_path(base_dir, repo)
+    if index_rebuild_due(db):
+        # Auto-build on a missing OR older-schema index — never E-IDX-CORRUPT
+        # to the user on an old index (the index is disposable).
+        try:
+            result = build_index(base_dir, repo)
+        except IndexingError as exc:
+            print(f"  {exc.diag.render()}")
+            return 1
+        if result.errors:
+            for diag in result.errors:
+                print(f"  {diag.render()}")
+            print(f"FAILED: {len(result.errors)} error(s)")
+            return 1
+    try:
+        rows = list_stale_rows(db)
+        stale_reason = index_stale_reason(db, base_dir, repo)
+    except IndexingError as exc:
+        print(f"  {exc.diag.render()}")
+        return 1
+    if stale_reason is not None:
+        stale = Diag(
+            "warning",
+            W_IDX_STALE,
+            f"{stale_reason} — rebuild with masora index <base-dir> --repo <path>",
+        )
+        print(f"  {stale.render()}")
+    for line in stale_result_lines(rows, flag=flag, zone=zone, limit=limit):
+        print(line)
     return 0
 
 

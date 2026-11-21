@@ -420,6 +420,18 @@ ONLY, never the summary (the summary is the injected one-liner; keeping the
 scope to the statement is deliberate — the statement is where a
 recommendation hides).
 
+Paired backtick spans are EXEMPT: the lint scans the statement after every
+matched `` `…` `` span is blanked (`re.sub(r"`[^`]*`", " ", statement)`) — a
+normative marker inside a verbatim code span or quote is an identifier, not
+a recommendation. The exemption is span-mechanical, deliberately without
+prose semantics: only the MATCHED pairs are blanked — a backtick left
+unpaired (odd count) stays in the scanned text together with everything
+after it, so a marker in that remainder still fires (e.g. with three
+backticks the first pair is blanked and the tail after the second is
+scanned as-is); a fenced block pairs like any other span (the opening and
+closing fence are just span delimiters); blockquote markers and smart
+quotes are NOT exempt — a quoted "should" still fires.
+
 ### 5.2 `.verify`
 
 ```yaml

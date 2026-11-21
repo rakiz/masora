@@ -47,7 +47,10 @@ leaves the code untouched.
    <query>` reads the index from the CLI — matching summaries, statements
    and each claim's `questions`/`keywords` (the matched lines are shown on
    the hit, and every hit group ends with the `masora explain` pointer);
-   the `'*'` query enumerates every indexed lineage. Without cppgraph,
+   the `'*'` query enumerates every indexed lineage. `masora list-stale
+   <base-dir> [--repo] [--flag] [--zone] [--limit]` is the full CLI variant
+   of the `list_stale` tool — the stale/restored/unknown, degraded and
+   off-version lineages, filterable and uncapped by default. Without cppgraph,
    `--symbol <name>` (CLI) / the search tool's `symbol` field (MCP) finds the
    claims anchored to a symbol by its recorded anchor identity (the SCIP
    symbol string for code anchors) — exact match first, substring fallback.

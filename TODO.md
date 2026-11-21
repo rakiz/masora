@@ -231,12 +231,26 @@ the agent at audit; the fail-closed refusals credited every time).
   amendment: already written and unpublished — do not run sync); a
   sync-time duplicate gate deferred (not E-SYNC-STACKED's job — that is
   the stacking audit).
-- [ ] W4 — ergonomics sweep: `list_stale` filterable (by status, by zone) +
+- [x] W4 — ergonomics sweep: `list_stale` filterable (by status, by zone) +
   a full CLI variant (the MCP list truncates); normative-warning scoping
   (own lineages / filter mode — today W-CLAIM-NORMATIVE on others' claims
   trains agents to ignore warnings, including W-GC-ACTIVE) + quote
   awareness (a "should" inside a verbatim quote must not fire); the
   E-TOMBSTONED course names its remedy.
+  → DONE 2026-11-21 (design + review + impl + 2 review rounds; owner
+  ruling: the backtick exemption SHIPS with a FORMAT.md §5.1 amendment):
+  full record in CHANGELOG [Unreleased]. Settled: flag = row predicate
+  within the listed population (never widens; degraded overlaps both
+  lists); zone = the new index `home` column (founder's parent as
+  recorded, filter-only); NO default cap (explicit limit + reported
+  omission); shared MCP/CLI renderer + the new `masora list-stale` CLI
+  (auto-build, rebuild-on-mismatch — newer schema refuses with the
+  outdated-binary hint, no ping-pong); backtick exemption = matched pairs
+  blanked (unpaired tail still fires); W-WRITE-SCOPED display scoping at
+  the MCP write surface (check/sync/gc untouched); E-TOMBSTONED remedies
+  verified + pinned (done by W2). The TODO premise "the MCP list
+  truncates" was wrong (no server-side cap existed) — the CLI's
+  motivation is client-side truncation + the full off-MCP surface.
 
 Out of scope (deferred 2026-11-20, owner): statement line-pointer drift
 warnings at recheck (heuristic statement parsing, fragile; guided recheck

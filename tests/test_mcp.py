@@ -33,7 +33,14 @@ from masora.audit import STATEMENT_MAX
 from masora.checker import check_base
 from masora.cli import main
 from masora.frontmatter import load_frontmatter
-from masora.index import build_index, index_db_path, normalize_source, search_layer2_capped
+from masora.index import (
+    SCHEMA_VERSION,
+    build_index,
+    index_db_path,
+    normalize_source,
+    search_layer2_capped,
+    stale_omitted_line,
+)
 from masora.sync import git_env
 from masora.ulid import new_ulid
 from masora.write import WriteError, records, write_and_check
@@ -3789,3 +3796,156 @@ def test_layer2_lineage_is_a_candidate_source(server, code_repo, base):
     assert is_error is False, text
     assert f"duplicate candidate lineage {ULID_L2}" in text
     assert "W-DUP-CANDIDATES" in text
+
+
+# --- list_stale filters (Phase 9 W4) ---------------------------------------
+
+
+def _stale_note_setup(server, code_repo, base, stub_bin):
+    """One note + a working-tree drift under the SAME graph fingerprints —
+    the note's lineage goes stale on the next build."""
+    repo, head = code_repo
+    server.ready()
+    note, _ = server.tool("note", note_args(repo, base))
+    (repo / "mongo" / "engine.cpp").write_text(
+        SOURCE.replace("    stop();", "    halt();"), encoding="utf-8"
+    )
+    install_stub_graph(
+        stub_bin,
+        repo,
+        head,
+        {
+            SYM_A: ("mongo/engine.cpp", 1, 4),
+            SYM_B: ("mongo/engine.cpp", 5, 6),
+            SYM_C: ("mongo/engine.cpp", 7, 8),
+        },
+        [(SYM_A, SYM_B), (SYM_A, SYM_C)],
+    )
+    return repo, note
+
+
+def test_list_stale_flag_narrows_the_population(server, code_repo, base, stub_bin):
+    repo, _ = _stale_note_setup(server, code_repo, base, stub_bin)
+    common = {"repo_root": str(repo), "base": str(base)}
+    text, is_error = server.tool("list_stale", {**common, "flag": "stale"})
+    assert is_error is False
+    assert text.startswith("re-check (1):")
+    for flag in (
+        "restored",
+        "unknown",
+        "suspect",
+        "doubted",
+        "pending",
+        "unanchored",
+        "off-version",
+    ):
+        text, is_error = server.tool("list_stale", {**common, "flag": flag})
+        assert is_error is False, flag
+        assert text == "no stale lineages", flag
+
+
+def test_list_stale_flag_validation_refuses_unknown_empty_non_string(server, code_repo, base):
+    repo, _head = code_repo
+    server.ready()
+    for bad in ("nonsense", "", 3):
+        text, is_error = server.tool(
+            "list_stale", {"repo_root": str(repo), "base": str(base), "flag": bad}
+        )
+        assert is_error is True, bad
+        assert "E-MCP-ARGS" in text, bad
+
+
+def test_list_stale_zone_matches_home_basename_and_full_path_case_folded(
+    server, code_repo, base, stub_bin
+):
+    repo, note = _stale_note_setup(server, code_repo, base, stub_bin)
+    common = {"repo_root": str(repo), "base": str(base)}
+    rel = note.splitlines()[0].split()[1]
+    month = rel.split("/")[0]
+    for zone in ("bring-up-order", "BRING-UP-ORDER", month):
+        text, is_error = server.tool("list_stale", {**common, "zone": zone})
+        assert is_error is False, zone
+        assert text.startswith("re-check (1):"), zone
+    text, _ = server.tool("list_stale", {**common, "zone": "zzz-no-such-zone"})
+    assert text == "no stale lineages"
+
+
+def test_list_stale_limit_caps_and_reports_the_omission(server, code_repo, base, stub_bin):
+    repo, _ = _stale_note_setup(server, code_repo, base, stub_bin)
+    common = {"repo_root": str(repo), "base": str(base)}
+    text, is_error = server.tool("list_stale", {**common, "limit": 0})
+    assert is_error is False
+    assert "re-check" not in text
+    assert stale_omitted_line(1) in text
+    uncapped, _ = server.tool("list_stale", common)
+    assert "more stale lineage(s)" not in uncapped
+
+
+def test_list_stale_no_arg_body_is_byte_identical_with_explicit_nones(
+    server, code_repo, base, stub_bin
+):
+    repo, _ = _stale_note_setup(server, code_repo, base, stub_bin)
+    common = {"repo_root": str(repo), "base": str(base)}
+    omitted, _ = server.tool("list_stale", common)
+    explicit, _ = server.tool("list_stale", {**common, "flag": None, "zone": None, "limit": None})
+    assert omitted == explicit
+    assert omitted.startswith("re-check (1):")
+
+
+def test_list_stale_gains_the_w_idx_stale_header_when_stale(server, code_repo, base, stub_bin):
+    repo, _ = _stale_note_setup(server, code_repo, base, stub_bin)
+    common = {"repo_root": str(repo), "base": str(base)}
+    # first call auto-builds the index (fresh — no warning)
+    text, _ = server.tool("list_stale", common)
+    assert "W-IDX-STALE" not in text
+    # a second note written after the build moment makes the index stale on
+    # the filesystem-freshness axis (its mtime is pushed past the tolerance —
+    # a note written milliseconds after the build is within it)
+    note2, _ = server.tool("note", note_args(repo, base, summary="Second lineage altogether"))
+    rel2 = note2.splitlines()[0].split()[1]
+    future = datetime.now(UTC).timestamp() + 30
+    os.utime(base / rel2, (future, future))
+    text, is_error = server.tool("list_stale", common)
+    assert is_error is False
+    lines = text.splitlines()
+    assert lines[0].startswith("warning W-IDX-STALE")
+    assert lines[1] == "re-check (1):"  # the second note is NOT in the index yet
+
+
+def test_list_stale_rebuilds_a_schema_mismatched_index(server, code_repo, base, stub_bin):
+    repo, _head = code_repo
+    server.ready()
+    server.tool("note", note_args(repo, base))
+    (repo / "mongo" / "engine.cpp").write_text(
+        SOURCE.replace("    stop();", "    halt();"), encoding="utf-8"
+    )
+    install_stub_graph(
+        stub_bin,
+        repo,
+        _head,
+        {
+            SYM_A: ("mongo/engine.cpp", 1, 4),
+            SYM_B: ("mongo/engine.cpp", 5, 6),
+            SYM_C: ("mongo/engine.cpp", 7, 8),
+        },
+        [(SYM_A, SYM_B), (SYM_A, SYM_C)],
+    )
+    text, is_error = server.tool("list_stale", {"repo_root": str(repo), "base": str(base)})
+    assert is_error is False  # auto-built
+    db = index_db_path(base, repo)
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute("UPDATE meta SET value = '1' WHERE key = 'schema_version'")
+        conn.commit()
+    finally:
+        conn.close()
+    text, is_error = server.tool("list_stale", {"repo_root": str(repo), "base": str(base)})
+    assert is_error is False
+    assert "E-IDX-CORRUPT" not in text
+    assert "re-check (1):" in text
+    conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    try:
+        stored = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()[0]
+    finally:
+        conn.close()
+    assert stored == SCHEMA_VERSION

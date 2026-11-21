@@ -303,3 +303,49 @@ def test_decision_statement_not_linted(tmp_path):
         statement="Decided: it would be better to resolve the shard key in the router.",
     )
     assert lint_warnings(tmp_path, data) == []
+
+
+# --- the backtick-pair exemption (Phase 9 W4, FORMAT.md §5.1) --------------
+
+
+def test_paired_backtick_span_is_exempt(tmp_path):
+    """A normative word inside a verbatim `…` span is an identifier, not a
+    recommendation — the paired span is blanked before the scan."""
+    data = make_claim(
+        ULID_L1, statement="The flag `should_retry` gates the batch before the threshold."
+    )
+    assert lint_warnings(tmp_path, data) == []
+
+
+def test_odd_backtick_count_is_not_exempt(tmp_path):
+    """An unpaired backtick changes nothing for the scan — the statement is
+    untouched when no span matches, so a bare 'should' still fires."""
+    data = make_claim(ULID_L1, statement="Run `git push, then we should split the shard.")
+    assert len(lint_warnings(tmp_path, data)) == 1
+
+
+def test_three_backticks_pair_then_scan_the_remainder(tmp_path):
+    """The ACTUAL span mechanics with an odd count above one: only the
+    matched pairs are blanked — with three backticks the first pair is
+    exempted and the unpaired third stays in the scanned text together with
+    everything after it, so a marker there still fires."""
+    data = make_claim(ULID_L1, statement="Ticks: `a` marks `b — we should split the shard.")
+    assert len(lint_warnings(tmp_path, data)) == 1
+
+
+def test_fenced_block_pairs_like_any_span(tmp_path):
+    """A markdown fence is not special: the opening and closing fences are
+    just backtick span delimiters — a fenced 'should' is exempt."""
+    data = make_claim(ULID_L1, statement="```\nWe should split the shard.\n```")
+    assert lint_warnings(tmp_path, data) == []
+
+
+def test_smart_quotes_are_not_exempt(tmp_path):
+    """The exemption is backtick-spans ONLY: a smart-quoted 'should' fires."""
+    data = make_claim(ULID_L1, statement='The reviewer wrote "we should split the shard".')
+    assert len(lint_warnings(tmp_path, data)) == 1
+
+
+def test_blockquote_marker_is_not_exempt(tmp_path):
+    data = make_claim(ULID_L1, statement="> we should split the shard")
+    assert len(lint_warnings(tmp_path, data)) == 1

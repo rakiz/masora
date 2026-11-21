@@ -98,7 +98,11 @@ the wave; commit at the wave boundary, nothing pushed.
   caught, and drove the deployment of, the dead cppgraph injection channel
   (installed 0.4.5 rejected facts contract v2; the fix existed in cppgraph
   0.4.8). Next action: re-run the full batch under the amended protocol —
-  that run computes THE go/no-go verdict.
+  that run computes THE go/no-go verdict. RUNNING 2026-11-21: the re-run
+  exercises the release candidate 0.10.0rc1 (every Phase 9 surface —
+  amendment, env sync, duplicate candidates, ergonomics — is in it);
+  corrections land as ordinary commits, no release until the run is green,
+  then the official 0.10.0.
 
 ### Phase 6: team life (AUDIT.md wave 5)
 
@@ -621,9 +625,10 @@ Clarifications to settle as each task starts (final audit 2026-09-25):
 Out of scope:
 
 - Non-code anchor providers (`file`, `url`).
-- Advanced MCP tools: `unrefute`, `recheck`, `history` (`explain` is PROMOTED to the checklist above — the evidence-chain surface now exists).
 - CI pipeline wiring (publication is PR-based; `masora check` runs locally in `sync`).
-- Duplicate-lineage handling (`same-as`).
+
+(Formerly out of scope, since SHIPPED: `unrefute` and `recheck`/`history`
+— Phase 6/8; `explain` — the checklist; `same-as` — Phase 8 wave 5.)
 
 ### Phase 2 — beyond cppgraph
 

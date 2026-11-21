@@ -2,13 +2,37 @@
 
 ## Current phase
 
-Idle — Phase 9 closed (W1 `acaee04`, W2 `0352da8`, W3 `867e400`, W4 pending
-commit). Next candidates (TODO.md): the per-branch context stamping design
-(ruled IMPORTANT — start from its open questions), the check-level keywords
-warning (deferred until the nudge proves insufficient), probe-budget scaling
-(deferred until ×10 base scale), the deferred W3 item (a sync-time duplicate
-gate — its own design when raised), the deferred W1-era items (statement
-line-pointer drift warnings, atomic multi-claim note).
+Release candidate 0.10.0rc1 + the Phase 5 evaluation re-run (TODO.md
+Phase 5). The rc is tagged, the eval exercises it; corrections land as
+ordinary commits (no release); when everything is corrected and green the
+official 0.10.0 is tagged on the final state.
+
+### 0.10.0rc1 + the evaluation re-run
+
+Objective: the go/no-go verdict — the Phase 5 run of 2026-10-03 was VOID
+(0 injections in 80 runs, the dead cppgraph channel), the amended protocol
+(docs/EVALUATION.md, 2026-10-04) is the rule, the re-run computes THE
+verdict. Reference: TODO.md Phase 5.
+
+- [x] Housekeeping — INPROGRESS's stale next-candidates corrected (the
+  per-branch context stamping SHIPPED in 0.8.0, commit d07e913 — the stale
+  note misdirected a session 2026-11-21); TODO's Phase 1 out-of-scope list
+  purged of shipped items (unrefute/recheck/history/same-as).
+- [x] Version bump 0.9.0 → 0.10.0rc1 (pyproject, CHANGELOG section, local
+  tag v0.10.0rc1 — NOTHING pushed).
+- [ ] Preflight — the cppgraph injection channel verified actually FIRING
+  (≥ 0.4.8, facts contract v2/v4 accepted); the eval machine, task
+  templates and the local sheet ready; seed checks.
+- [ ] The batch — ~20 tasks × 2 conditions per docs/EVALUATION.md; artifacts
+  off-repo (the private sheet).
+- [ ] Grading + the verdict recorded; fixes (if any) as ordinary commits;
+  re-runs per the protocol's amendment rule.
+- [ ] All green → the official 0.10.0 (CHANGELOG section renamed/dated,
+  pyproject 0.10.0, tag v0.10.0 — push on the owner's word).
+
+## Ledger
+
+(new entries per delegation)
 
 ## Ledger
 

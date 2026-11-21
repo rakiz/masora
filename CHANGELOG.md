@@ -10,6 +10,32 @@
 
 ### Added
 
+- **Duplicate candidates at `note` time** — the response of every `note`
+  (founder and amendment) may end with up to 3 `candidate` lines plus a
+  `W-DUP-CANDIDATES` warning naming the near-matching existing lineages and
+  the matched signal, so the writer dedups or amends instead of founding a
+  duplicate (the rollout reports' most costly mismatch: search-before-write
+  missed an existing claim written in different vocabulary). The sweep is a
+  pure local scan over the shared pre-write parse (`CheckResult.records` —
+  zero new parsing, the index is never opened, fresh clones included):
+  corpus = the check envelope's DISPLAYED version per lineage (aliased
+  lineages skipped — candidates are canonical-only); score =
+  `clamp01(0.6·jaccard(summary+statement) + 0.3·keyword/question bridge +
+  0.4·anchor-overlap bonus)` with a recall-lean 0.30 floor, a hard cap of 3
+  and an anchor-only cap of 1 (a hub symbol cannot crowd out lexical
+  candidates); the remedy names the exact moves (founder: `gc --lineage
+  <uid>` while unpublished / amend / a `same-as` event in the DUPLICATE
+  lineage; amendment: the version is already written and unpublished — do
+  not run sync if it duplicates a candidate). Advisory by design: a sweep
+  failure degrades to no warning, never breaks the write; a base above
+  5000 lineages skips the sweep with an explicit note. Known blind spots
+  documented (synonyms never declared anywhere). (`masora/dupes.py` new,
+  `masora/checker.py`, `masora/mcp.py`, `masora/diagnostics.py`,
+  docs/TROUBLESHOOTING.md, docs/AGENT_INSTRUCTIONS.md,
+  masora/skills/masora/SKILL.md, docs/ARCHITECTURE.md, tests/.)
+
+### Added
+
 - **Environment sync (clone alignment, graph-refusal split, index rebuild at
   the source)** — the second rollout-friction cluster:
   - **Clone auto-alignment**: `masora sync` and `masora gc` align the local

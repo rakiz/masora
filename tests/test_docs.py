@@ -296,6 +296,32 @@ def test_statement_soft_limit_in_both_docs() -> None:
     assert clause in flat(skill_text())
 
 
+def test_duplicate_candidate_remedy_in_both_docs() -> None:
+    """Phase 9 W3: the note tool's pre-write duplicate sweep is documented
+    with its remedy on BOTH sides of the byte-identical copy convention —
+    for BOTH note modes, with the same-as placement right (the event lives
+    in the DUPLICATE lineage; an amendment is already a written, unpublished
+    version with no note-tool undo, so its remedy differs from the gc
+    founder triad)."""
+    remedy = (
+        "for a real duplicate, keep ONE writer. Founder note: `masora gc --lineage"
+        " <uid>` (unpublished, so no tombstone), amend the existing lineage instead,"
+        " or a `same-as` dedup; amendment: the version is already written and"
+        " unpublished (no undo — do not run sync if it is a duplicate): dedup via a"
+        " `same-as` event in the DUPLICATE lineage (`targets` = its own founder,"
+        " `canonical` = the candidate lineage's founder, `reason` mandatory —"
+        " hand-authored, not a note-tool kind) or keep it when the fact is distinct;"
+        " the candidate lineage itself is amendable (`note` with `lineage:"
+        " <candidate-ulid>`)."
+    )
+
+    def flat(text: str) -> str:
+        return " ".join(text.split())
+
+    assert remedy in flat(AGENT_INSTRUCTIONS.read_text(encoding="utf-8"))
+    assert remedy in flat(skill_text())
+
+
 def test_changelog_version_headers_are_unique() -> None:
     seen: dict[str, int] = {}
     duplicates = []

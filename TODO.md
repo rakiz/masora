@@ -215,11 +215,22 @@ the agent at audit; the fail-closed refusals credited every time).
   the merge-base-independent lineage-aware merged-tree drop (the actual
   deadlock killer); E-MCP-GRAPH retired for E-GRAPH-PROVIDER/STALE/ABSENT;
   index rebuild at the mutation source on the staleness predicate.
-- [ ] W3 — duplicate candidates at write: before a note commits, a pre-write
+- [x] W3 — duplicate candidates at write: before a note commits, a pre-write
   sweep surfaces near-matching lineages in the did-you-mean style of
   resolve_anchors ("this statement may overlap lineage 01M3Z9K8…"). The
   most costly mismatch reported: search-before-write missed an existing
   claim written in different vocabulary.
+  → DONE 2026-11-21 (design + review + impl + 2 review rounds): full record
+  in CHANGELOG [Unreleased]. Settled: non-blocking (W-DUP-CANDIDATES +
+  ≤3 candidate lines AFTER the W1 closing notes — the write proceeds,
+  duplicate-ness is a judgment); local scan over the shared pre-write parse
+  (CheckResult.records), index never opened; corpus = the envelope's
+  DISPLAYED version, canonical-only; jaccard + keyword/question bridge +
+  anchor-overlap bonus, floor 0.30, cap 3, anchor-only cap 1 (hub
+  containment); mode-correct remedies (founder gc/amend/same-as;
+  amendment: already written and unpublished — do not run sync); a
+  sync-time duplicate gate deferred (not E-SYNC-STACKED's job — that is
+  the stacking audit).
 - [ ] W4 — ergonomics sweep: `list_stale` filterable (by status, by zone) +
   a full CLI variant (the MCP list truncates); normative-warning scoping
   (own lineages / filter mode — today W-CLAIM-NORMATIVE on others' claims

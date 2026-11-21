@@ -17,6 +17,8 @@ import pytest
 from helpers import (
     SHA,
     ULID_L1,
+    ULID_L2,
+    anchor,
     fingerprint_doc,
     install_stub_cppgraph,
     install_stub_graph,
@@ -3507,3 +3509,283 @@ def test_midverify_spawn_break_refuses_retry_first(server, code_repo, base, stub
     assert "E-GRAPH-PROVIDER" in text
     assert "retry the call first" in text
     assert "verify/recheck refuse to guess" in text
+
+
+# --- Phase 9 W3: the pre-write duplicate-candidate sweep --------------------
+
+
+def dup_args(repo: Path, base_dir: Path | None, **overrides) -> dict:
+    """A note whose text is disjoint from `note_args`' (no shared token)."""
+    args = {
+        "statement": "The util module exports the checkpoint helper for tests.",
+        "summary": "Checkpoint helper exports",
+        "repo_root": str(repo),
+        "base": str(base_dir) if base_dir is not None else None,
+        "anchors": [SYM_B],
+    }
+    args.update(overrides)
+    return args
+
+
+def candidate_lines(text: str) -> list[str]:
+    return [line for line in text.splitlines() if line.startswith("duplicate candidate")]
+
+
+def test_keyword_bridge_fires_with_zero_statement_overlap(server, code_repo, base):
+    """The exact-token bridge over BOTH sides' declared keywords fires on its
+    own (0.3 >= DUP_MIN_SCORE) even with zero summary/statement overlap —
+    the rollout's missed-claim scenario (same fact, different vocabulary)."""
+    repo, _head = code_repo
+    server.ready()
+    first, _ = server.tool("note", note_args(repo, base, keywords=["bringup"]))
+    founder = first.splitlines()[1].split()[1]
+    text, is_error = server.tool("note", dup_args(repo, base, keywords=["bringup"]))
+    assert is_error is False, text
+    assert f"duplicate candidate lineage {founder}" in text
+    assert "W-DUP-CANDIDATES" in text
+    assert "questions/keywords bridge" in text
+    # Founder mode: the gc remedy names the freshly minted lineage uid.
+    assert "gc --lineage" in text
+
+
+def test_anchor_overlap_fires_with_zero_text_overlap(server, code_repo, base):
+    """Two shared anchor identities carry a candidate over the floor alone
+    (0.4) — the additive bonus, never an unconditional inclusion."""
+    repo, _head = code_repo
+    server.ready()
+    first, _ = server.tool("note", note_args(repo, base))
+    founder = first.splitlines()[1].split()[1]
+    text, is_error = server.tool("note", dup_args(repo, base, anchors=[SYM_A, "tick"]))
+    assert is_error is False, text
+    assert f"duplicate candidate lineage {founder}" in text
+    assert "2 shared anchor(s)" in text
+
+
+def test_amendment_excludes_its_own_lineage_from_the_sweep(server, code_repo, base):
+    """Amending a lineage never lists that lineage as its own duplicate —
+    a version of the same lineage is not a duplicate of itself."""
+    repo, _head = code_repo
+    server.ready()
+    first, _ = server.tool("note", note_args(repo, base, keywords=["bringup"]))
+    founder = first.splitlines()[1].split()[1]
+    other, _ = server.tool("note", dup_args(repo, base, keywords=["bringup"]))
+    assert f"duplicate candidate lineage {founder}" in other
+    text, is_error = server.tool("note", amend_args(repo, base, founder))
+    assert is_error is False, text
+    assert f"duplicate candidate lineage {founder}" not in text
+    # The sweep still ran: the OTHER lineage (shared keyword) is listed.
+    assert "W-DUP-CANDIDATES" in text
+
+
+def test_aliased_lineage_never_listed_canonical_listed(server, code_repo, base):
+    """An actively-aliased lineage is already deduplicated: the sweep skips
+    it entirely and lists the CANONICAL twin it folds into."""
+    repo, _head = code_repo
+    server.ready()
+    canon_text, _ = server.tool("note", note_args(repo, base))
+    canonical = canon_text.splitlines()[1].split()[1]
+    dup_id = later_ulid(ULID_L1)
+    write_event(
+        base,
+        f"2026-09/x/{dup_id}.claim.md",
+        make_claim(
+            dup_id,
+            summary="Bring-up order: start before stop",
+            statement="start() must run before stop() in bring-up.",
+        ),
+    )
+    same_as_id = later_ulid(dup_id)
+    write_event(
+        base,
+        f"2026-09/x/{same_as_id}.same-as.md",
+        make_same_as(same_as_id, dup_id, dup_id, canonical),
+    )
+    text, is_error = server.tool("note", note_args(repo, base))
+    assert is_error is False, text
+    assert f"duplicate candidate lineage {canonical}" in text
+    assert dup_id not in text
+
+
+def test_candidate_cap_three_and_anchor_only_cap_one(server, code_repo, base):
+    """At most 3 candidates are listed, and at most 1 of them is an
+    anchor-ONLY match (hub containment)."""
+    from masora.dupes import DUP_MAX_CANDIDATES
+
+    repo, _head = code_repo
+    server.ready()
+    twins = [
+        server.tool("note", note_args(repo, base, anchors=[SYM_B]))[0].splitlines()[1].split()[1]
+        for _ in range(2)
+    ]
+    hubs = [
+        server.tool("note", dup_args(repo, base, anchors=[SYM_A, "tick"]))[0]
+        .splitlines()[1]
+        .split()[1]
+        for _ in range(2)
+    ]
+    text, is_error = server.tool("note", note_args(repo, base))
+    assert is_error is False, text
+    cands = candidate_lines(text)
+    assert len(cands) == DUP_MAX_CANDIDATES
+    listed = {line.split()[3] for line in cands}
+    # Explicit expectation, not signal-string sniffing: the twins share the
+    # final note's full text (lexical part above the floor — not anchor-only);
+    # the hubs share NO text tokens with it (lexical part 0 — anchor-only,
+    # capped at one).
+    assert set(twins) <= listed
+    anchor_only = listed & set(hubs)
+    assert len(anchor_only) == 1
+    assert listed == set(twins) | anchor_only
+
+
+def test_refused_note_pays_no_scan_cost(server, code_repo, base):
+    """A refused note never runs the sweep: the anchor pass refuses
+    (E-MCP-ANCHOR) before the shared pass, so the response carries no
+    candidate lines even with a near-duplicate in the base."""
+    repo, _head = code_repo
+    server.ready()
+    server.tool("note", note_args(repo, base))
+    text, is_error = server.tool("note", note_args(repo, base, anchors=["t"]))
+    assert is_error is True
+    assert "E-MCP-ANCHOR" in text
+    assert "W-DUP-CANDIDATES" not in text
+    assert "duplicate candidate" not in text
+    assert len(list(base.rglob("*.claim.md"))) == 1
+
+
+def test_founder_response_without_candidates_keeps_w1_byte_shape(server, code_repo, base):
+    """With no candidate, the founder response is exactly the W1-pinned
+    shape — the sweep adds nothing (byte-identity holds when silent)."""
+    repo, _head = code_repo
+    server.ready()
+    server.tool("note", note_args(repo, base))
+    text, is_error = server.tool("note", dup_args(repo, base))
+    assert is_error is False, text
+    assert [line.split()[0] for line in text.splitlines()] == [
+        "wrote",
+        "id",
+        "lineage",
+        "anchors",
+    ]
+
+
+def test_candidates_come_after_the_w1_closing_notes(server, code_repo, base):
+    """The candidate lines + W-DUP-CANDIDATES append AFTER the W1 closing
+    notes — the notes still close the amendment response proper."""
+    repo, _head = code_repo
+    server.ready()
+    first, _ = server.tool("note", note_args(repo, base))
+    founder = first.splitlines()[1].split()[1]
+    second, _ = server.tool("note", note_args(repo, base))
+    assert "W-DUP-CANDIDATES" in second  # the twin is listed for the founder
+    text, is_error = server.tool("note", amend_args(repo, base, founder))
+    assert is_error is False, text
+    lines = text.splitlines()
+    notes_end = next(
+        i for i, line in enumerate(lines) if "explain/history read the fresh fold" in line
+    )
+    first_cand = next(i for i, line in enumerate(lines) if line.startswith("duplicate candidate"))
+    assert notes_end < first_cand
+    assert lines[-1].startswith("warning W-DUP-CANDIDATES")
+    # Amendment mode: the version is already written and unpublished — the
+    # remedy names the do-not-publish action and the same-as placement (the
+    # event lives in the DUPLICATE lineage: its own founder as targets, the
+    # candidate lineage's founder as canonical), NEVER a `masora gc
+    # --lineage` on the minted VERSION uid (gc resolves lineages only); the
+    # candidate-lineage pointer stays.
+    assert "gc --lineage" not in text
+    assert "do not run sync" in lines[-1]
+    assert "same-as event in the DUPLICATE lineage" in lines[-1]
+    assert "canonical = the candidate lineage's founder" in lines[-1]
+    assert "reason mandatory" in lines[-1]
+    assert "note with lineage: <candidate-ulid>" in lines[-1]
+
+
+def test_sweep_failure_degrades_to_no_lines():
+    """The advisory precedent: any sweep exception degrades to no lines and
+    never breaks the write."""
+    from masora.mcp import _duplicate_sweep_lines
+
+    class Boom:
+        @property
+        def records(self):
+            raise RuntimeError("boom")
+
+    data = {"summary": "s", "statement": "t", "anchors": []}
+    assert _duplicate_sweep_lines(Boom(), data, False, None, "01J8Z3K0000000000000000000") == []
+
+
+def test_sweep_over_the_lineage_cap_skips_non_silently():
+    """DUP_MAX_LINEAGES guard: past the cap the sweep skips, and the skip is
+    NON-silent — the response carries an explicit note line."""
+    from types import SimpleNamespace
+
+    from masora.dupes import DUP_MAX_LINEAGES
+    from masora.mcp import _duplicate_sweep_lines
+
+    records = [
+        SimpleNamespace(
+            id=str(i),
+            lineage=str(i),
+            summary="s",
+            statement="t",
+            questions=(),
+            keywords=(),
+            anchor_identities=(),
+        )
+        for i in range(DUP_MAX_LINEAGES + 1)
+    ]
+    shared = SimpleNamespace(
+        records=records,
+        envelopes=[
+            {"lineage": str(i), "displayed": str(i), "alias_of": None}
+            for i in range(DUP_MAX_LINEAGES + 1)
+        ],
+    )
+    lines = _duplicate_sweep_lines(
+        shared, {"summary": "s", "statement": "t", "anchors": []}, False, None, "UID"
+    )
+    assert len(lines) == 1
+    assert "sweep skipped" in lines[0]
+    assert str(DUP_MAX_LINEAGES) in lines[0]
+
+
+def test_sweep_never_needs_the_index(server, code_repo, base):
+    """Fresh-clone identical: the sweep reads the shared check pass, never
+    the search index — candidates fire with no index DB on disk."""
+    repo, _head = code_repo
+    server.ready()
+    assert not index_db_path(base, repo).exists()
+    server.tool("note", note_args(repo, base))
+    text, is_error = server.tool("note", note_args(repo, base))
+    assert is_error is False, text
+    assert "W-DUP-CANDIDATES" in text
+    assert not index_db_path(base, repo).exists()
+
+
+def test_layer2_lineage_is_a_candidate_source(server, code_repo, base):
+    """Layer-2/decision claims ARE sources: a hand-written layer-2 lineage
+    with matching text is listed as a candidate."""
+    repo, _head = code_repo
+    server.ready()
+    write_event(
+        base,
+        f"2026-09/x/{ULID_L2}.claim.md",
+        make_claim(
+            ULID_L2,
+            format_version=2,
+            layer=2,
+            origin="redwood-bf-triage",
+            entry_kind="known_issue",
+            task_id="T-42",
+            revision="rev-1",
+            error_class="hang",
+            summary="Bring-up order: start before stop",
+            statement="start() must run before stop() in bring-up.",
+            anchors=[anchor(identity=SYM_A)],
+        ),
+    )
+    text, is_error = server.tool("note", note_args(repo, base))
+    assert is_error is False, text
+    assert f"duplicate candidate lineage {ULID_L2}" in text
+    assert "W-DUP-CANDIDATES" in text

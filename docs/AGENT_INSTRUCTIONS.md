@@ -21,7 +21,17 @@ The `masora` MCP server (`masora mcp`) exposes twelve tools:
   — `verify` it right after. An unanchored amendment loses drift detection
   one-way (a version with no anchors cannot go stale). When `verify` refuses
   with E-MCP-DRIFT, the remedy IS the amendment: `note` with
-  `lineage: <ulid>`.
+  `lineage: <ulid>`. A pre-write sweep surfaces near-matching existing
+  lineages as duplicate candidates (advisory, never a refusal): when
+  `W-DUP-CANDIDATES` fires, check them — for a real duplicate, keep ONE
+  writer. Founder note: `masora gc --lineage <uid>` (unpublished, so no
+  tombstone), amend the existing lineage instead, or a `same-as` dedup;
+  amendment: the version is already written and unpublished (no undo — do
+  not run sync if it is a duplicate): dedup via a `same-as` event in the
+  DUPLICATE lineage (`targets` = its own founder, `canonical` = the
+  candidate lineage's founder, `reason` mandatory — hand-authored, not a
+  note-tool kind) or keep it when the fact is distinct; the candidate
+  lineage itself is amendable (`note` with `lineage: <candidate-ulid>`).
 - `resolve_anchors` — resolve anchor refs DRY, exactly as `note` resolves
   them at write time (same provider, same fragment rules, same
   diagnostics): each ref reports its resolved SCIP identity or its refusal

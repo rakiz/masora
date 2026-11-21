@@ -18,7 +18,7 @@ from pathlib import Path
 
 from . import cppgraph, schema
 from .audit import STATEMENT_MAX
-from .checker import _parse_event_file, discover_event_files
+from .checker import CheckResult, _parse_event_file, discover_event_files
 from .diagnostics import (
     E_GRAPH_ABSENT,
     E_GRAPH_PROVIDER,
@@ -34,11 +34,13 @@ from .diagnostics import (
     E_MCP_UNKNOWN_ID,
     E_PROOFQUERY,
     E_TOMBSTONED,
+    W_DUP_CANDIDATES,
     W_IDX_STALE,
     W_MCP_PROTO,
     CheckFailure,
     Diag,
 )
+from .dupes import DUP_MAX_LINEAGES, CorpusEntry, duplicate_candidates
 from .explain import ExplainError, _lineage_records, explain_lineage
 from .frontmatter import load_frontmatter
 from .history import HistoryError, history_lineage
@@ -484,6 +486,105 @@ def _resolve_amend_lineage(
     )
 
 
+def _duplicate_sweep_lines(
+    shared: CheckResult, data: dict, amending: bool, exclude_lineage: str | None, uid: str
+) -> list[str]:
+    """Phase 9 W3: the pre-write duplicate-candidate sweep's response lines.
+
+    Advisory, never a refusal: the corpus is the shared check pass's fold
+    envelopes — the DISPLAYED version of each lineage only (no fold
+    re-derivation, no newest-active fallback; aliased lineages are already
+    deduplicated and skipped; a lineage that displays nothing is skipped).
+    The amendment's own lineage is excluded (a version of the same lineage is
+    not a duplicate of itself). The search index is never opened — a fresh
+    clone behaves identically. Any failure degrades to no lines: the write
+    must never break on an advisory pass.
+    """
+    try:
+        by_id = {record.id: record for record in shared.records}
+        corpus: list[CorpusEntry] = []
+        for envelope in shared.envelopes:
+            if envelope["alias_of"] is not None:
+                continue
+            displayed = envelope["displayed"]
+            if displayed is None:
+                continue
+            record = by_id.get(displayed)
+            if record is None or record.lineage == exclude_lineage:
+                continue
+            corpus.append(
+                CorpusEntry(
+                    lineage=envelope["lineage"],
+                    displayed=displayed,
+                    summary=record.summary or "",
+                    statement=record.statement or "",
+                    questions=record.questions,
+                    keywords=record.keywords,
+                    anchors=frozenset(record.anchor_identities),
+                )
+            )
+        if not corpus:
+            return []
+        if len(corpus) > DUP_MAX_LINEAGES:
+            return [
+                (
+                    f"note duplicate-candidate sweep skipped: {len(corpus)} lineages exceed"
+                    f" the {DUP_MAX_LINEAGES} cap — use `search` before writing near-certain"
+                    " topics"
+                )
+            ]
+        candidates = duplicate_candidates(
+            summary=data["summary"],
+            statement=data["statement"],
+            questions=tuple(data.get("questions", ())),
+            keywords=tuple(data.get("keywords", ())),
+            anchors={anchor["identity"] for anchor in data["anchors"]},
+            corpus=corpus,
+        )
+        if not candidates:
+            return []
+        lines = [
+            f"duplicate candidate lineage {candidate.lineage}"
+            f" (displayed {candidate.displayed}) score {candidate.score:.2f}"
+            f" — {candidate.signals}"
+            for candidate in candidates
+        ]
+        names = ", ".join(candidate.lineage for candidate in candidates)
+        head = (
+            f"{len(candidates)} existing lineage(s) near-match this note ({names}) —"
+            f" if it records the SAME fact as one of them, keep ONE writer:"
+        )
+        if amending:
+            # The minted uid is a new VERSION of an existing lineage —
+            # already written, UNPUBLISHED, with no note-tool undo (gc
+            # removes lineages, never versions): the action is to not
+            # publish it. `masora gc --lineage` resolves lineages only
+            # (E-GC-UNKNOWN on a version id), so the gc remedy is
+            # founder-mode only.
+            remedy = (
+                " this version is already written and UNPUBLISHED (no note-tool undo"
+                " — do not run sync if it duplicates a candidate): dedup via a same-as"
+                " event in the DUPLICATE lineage (targets = its own founder, canonical"
+                " = the candidate lineage's founder, reason mandatory — hand-authored,"
+                " not a note-tool kind; FORMAT.md §5.5), or keep the version when the"
+                " fact is distinct; the candidate lineage itself is amendable (note"
+                " with lineage: <candidate-ulid>)"
+            )
+        else:
+            remedy = (
+                f" discard the new note with masora gc --lineage {uid} (unpublished, so"
+                " no tombstone), or skip this write and amend the existing lineage"
+                " instead (note with lineage: <ulid>), or dedup via a same-as event in"
+                " the DUPLICATE lineage (targets = its own founder, canonical = the"
+                " existing lineage's founder, reason mandatory — hand-authored, not a"
+                " note-tool kind; FORMAT.md §5.5); a distinct fact keeps the note"
+            )
+        lines.append(Diag("warning", W_DUP_CANDIDATES, head + remedy).render())
+        return lines
+    except Exception:  # noqa: BLE001 — advisory precedent: never break the write
+        return []
+
+
 def _tool_note(args: dict) -> str:
     _refuse_human_source(args)
     statement = _req_str(args, "statement")
@@ -766,6 +867,12 @@ def _tool_note(args: dict) -> str:
     if shared is None:
         shared = checked(base_dir)
 
+    # Phase 9 W3: the pre-write duplicate-candidate sweep runs HERE — after
+    # the shared pass exists (both modes), before the write; every refusal
+    # above has already fired, so a refused note pays no scan cost. Advisory:
+    # any failure degrades to no lines.
+    dup_lines = _duplicate_sweep_lines(shared, data, amending, lineage if amending else None, uid)
+
     rel, warnings = write_and_check(base_dir, data, shared=shared)
     # D5: both modes report the same line order; amendment inserts the
     # version/supersedes lines after the lineage and appends its notes.
@@ -797,6 +904,10 @@ def _tool_note(args: dict) -> str:
                 " fold, never the index",
             ).render()
         )
+    # W3: the candidate lines + the W-DUP-CANDIDATES warning follow the W1
+    # closing notes BY DESIGN — the founder response stays byte-identical
+    # when nothing matches.
+    lines.extend(dup_lines)
     return "\n".join(lines)
 
 
@@ -1608,7 +1719,9 @@ TOOLS = [
             " `lineage` the note AMENDS instead: it writes a NEW claim VERSION of the resolved"
             " lineage (id != lineage, reason mandatory, born unverified) — omitted fields are"
             " inherited from the displayed version, restated fields replace them verbatim."
-            " Code anchors are resolved"
+            " Before writing, a pre-write sweep surfaces near-matching existing lineages as"
+            " duplicate candidates (W-DUP-CANDIDATES, advisory — never a refusal): check"
+            " them before keeping the note. Code anchors are resolved"
             " via the cppgraph provider and fingerprinted + snapshotted at write time; refuses"
             " a broken provider (E-GRAPH-PROVIDER), a graph behind HEAD or of unverifiable"
             " currency (E-GRAPH-STALE) or an absent graph store (E-GRAPH-ABSENT), plus"

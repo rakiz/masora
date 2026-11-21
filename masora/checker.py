@@ -109,6 +109,10 @@ class CheckResult:
     # by explain/history (alias rendering) and `masora gc` (E-GC-CANONICAL).
     founder_lineages: frozenset[str] = frozenset()
     same_as_targets: dict[str, frozenset[str]] = field(default_factory=dict)
+    # The validated event records of this pass; lets a shared-pass consumer
+    # (the note tool's pre-write duplicate sweep) read the DISPLAYED version's
+    # fields without a second full parse.
+    records: list[EventRecord] = field(default_factory=list)
 
     @property
     def errors(self) -> list[Diag]:
@@ -273,6 +277,7 @@ def check_base(base_dir: Path) -> CheckResult:
         structural_claims=structural_claims,
         founder_lineages=founder_lineages,
         same_as_targets={k: frozenset(v) for k, v in same_as_targets.items()},
+        records=valid,
     )
 
 

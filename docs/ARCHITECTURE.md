@@ -835,7 +835,15 @@ note (`W-IDX-STALE` wording — the index is never auto-built) and, for an
 unanchored amendment, the one-way drift-detection loss (D7). The fold
 (`fold.py`), FORMAT.md and the schema layer are untouched: an amendment is
 an ordinary appended `.claim` event that folds, displays and verifies
-exactly per §6.
+exactly per §6. Phase 9 W3 adds the pre-write duplicate-candidate sweep:
+after the shared pass exists and before the write, `dupes.py` (pure scoring,
+no I/O — the sweep keeps check posture over the fold envelopes' DISPLAYED
+versions and never opens the search index, so a fresh clone behaves
+identically) scores each lineage against the note; the candidate lines and
+the `W-DUP-CANDIDATES` warning append AFTER the W1 closing notes (the
+founder response's byte-identity is deliberately relaxed once candidates
+fire), the whole pass is advisory — any failure degrades to no lines and the
+write proceeds.
 
 The write path (`masora/write.py`) is shared by all SIX write tools:
 `resolve_base()` honours an explicit `base` parameter first (a caller-provided

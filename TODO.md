@@ -98,11 +98,19 @@ the wave; commit at the wave boundary, nothing pushed.
   caught, and drove the deployment of, the dead cppgraph injection channel
   (installed 0.4.5 rejected facts contract v2; the fix existed in cppgraph
   0.4.8). Next action: re-run the full batch under the amended protocol —
-  that run computes THE go/no-go verdict. RUNNING 2026-11-21: the re-run
-  exercises the release candidate 0.10.0rc1 (every Phase 9 surface —
-  amendment, env sync, duplicate candidates, ergonomics — is in it);
-  corrections land as ordinary commits, no release until the run is green,
-  then the official 0.10.0.
+  that run computes THE go/no-go verdict. RE-RUN 2026-11-22 (the rc1 batch,
+  opencode container harness — docs/EVALUATION.md amendments 2026-11-21/22):
+  40/40 runs, panel grading (sonnet + gpt-5-codex, blind, max-of-two):
+  WRONG DEDUCTIONS WITH 7 vs WITHOUT 9 (the order holds under every
+  aggregation); COST $0.50 vs $0.33 (+54% — investigation depth, the
+  injections negligible). The pre-registered conjunction rule reads FAIL;
+  the owner consigned BOTH readings (2026-11-22): the quality result holds
+  even on a frozen snapshot, the compounding value (an error discovered
+  once is recorded, never recurs) is outside a one-shot paired protocol by
+  construction; the cost is partly base-enrichment work. The go/no-go
+  question itself is overtaken by the daily deployment; the actionable
+  outcome is the injection-slimming iteration (§7: shrink the injection),
+  a normal product task, not a make-or-break.
 
 ### Phase 6: team life (AUDIT.md wave 5)
 

@@ -195,3 +195,20 @@ The re-specified pieces:
   (schema 9). W-CTX-DEGRADED persists on part of the lineages (the known
   probe-budget limit) — recorded, not fixed: the protocol runs on the
   deployment as it ships.
+
+## Amendment 2026-11-22 (recorded before scoring; §4a grader)
+
+**The §4a grader becomes an agent panel, blind, multi-family.** The
+"human grader" assumed a single-author manual pass; the scoring is
+instead TWO INDEPENDENT AGENT GRADERS from two DIFFERENT model families —
+both different from the family that authored the graded runs
+(`ai-gateway-misc/fw-glm-5.3-flash`): `ai-gateway-anthropic/
+claude-sonnet-5-5` and `ai-gateway-openai/gpt-5.1`. Each grader receives,
+per run, the task question, the task's REFERENCE claims (summary +
+statement) and the run's final answer — keyed by run id ONLY, the
+condition label joined after scoring; it reports per run: wrong
+deductions yes/no, the contradicted claim ULID(s), the quoted sentence,
+confidence. A disagreement between the two graders is arbitrated by the
+owner (the arbitration record lands in the sheet); a family never scores
+alone. The verdict rule §6 is unchanged and is computed only after the
+join.
